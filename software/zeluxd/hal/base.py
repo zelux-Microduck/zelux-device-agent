@@ -37,7 +37,7 @@ class Hal(abc.ABC):
         """停采集任务、关总线、卸力。"""
 
     # ---------- 舵机 ----------
-    async def servo_take(self) -> None:
+    async def servo_take(self, supported: bool = False) -> None:
         raise hardware("这台机器没有舵机总线")
 
     async def servo_release(self) -> None:
@@ -46,7 +46,8 @@ class Hal(abc.ABC):
     async def servo_read(self, sid: int) -> dict:
         raise hardware("这台机器没有舵机总线")
 
-    async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False) -> None:
+    async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
+                          confirmed: bool = False) -> None:
         raise hardware("这台机器没有舵机总线")
 
     async def servo_torque(self, on: bool, ids: list[int] | None = None) -> None:

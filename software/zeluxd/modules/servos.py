@@ -210,7 +210,7 @@ class Module(BaseModule):
         sub = str(args.get("op", "status"))
         if sub == "take":
             t0 = time.monotonic()
-            res = await self.hal.servo_take()
+            res = await self.hal.servo_take(supported=args.get("supported") is True)
             res = res if isinstance(res, dict) else {}
             took = res.get("took_ms")
             if took is None:      # 模拟 HAL 不报耗时，这里自己量
@@ -266,12 +266,13 @@ class Module(BaseModule):
         except (KeyError, TypeError, ValueError):
             raise ZeluxError("写寄存器要带 id / reg / value", "denied") from None
 
-        if reg in DANGER and args.get("confirm") is not True:
-            # 这里故意把后果写全：让人在点确认之前就知道会坏在哪
+        confirmed = args.get("confirm") is True
+        if reg in DANGER and not confirmed:
+            # Explain the consequence before the operator confirms a persistent or hazardous edit.
             raise denied(f"寄存器 {reg} 是危险寄存器，改了会出事：{DANGER[reg]}。"
                          f"确实要改请带 confirm:true")
-
-        await self.hal.servo_write(sid, reg, value, bool(args.get("eeprom", False)))
+        await self.hal.servo_write(sid, reg, value, bool(args.get("eeprom", False)),
+                                   confirmed=confirmed)
         self._touch(sid, reg, value)
         self._save_draft()
         self.log_event(f"{sid} 号 寄存器 {reg} ← {value}")
@@ -318,7 +319,7 @@ class Module(BaseModule):
         if setter:
             await setter(sid, ticks)
         else:
-            await self.hal.servo_write(sid, R_OFFSET, ticks & 0xFFFF, True)
+            await self.hal.servo_write(sid, R_OFFSET, ticks & 0xFFFF, True, confirmed=True)
 
     # ---------------- 官方姿势 ----------------
     async def _pose(self, args: dict) -> dict:
@@ -442,7 +443,8 @@ class Module(BaseModule):
                     await setter(sid_i, int(item["direction"]))
                 for key, reg in (("min", R_MIN), ("max", R_MAX)):
                     if key in item:
-                        await self.hal.servo_write(sid_i, reg, int(item[key]), True)
+                        await self.hal.servo_write(sid_i, reg, int(item[key]), True,
+                                                   confirmed=True)
                 applied.append(sid_i)
             except ZeluxError as exc:
                 raise hardware(f"{sid} 号写不进去（{exc.message}），先检查这颗的线再重新落盘") from None

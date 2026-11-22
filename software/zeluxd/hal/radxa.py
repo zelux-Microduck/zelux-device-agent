@@ -182,8 +182,8 @@ class RadxaHal(Hal):
                 "motiond": self._motion_sock.exists()}
 
     # ---------------- 舵机 ----------------
-    async def servo_take(self) -> dict:
-        return await self.servo.take()
+    async def servo_take(self, supported: bool = False) -> dict:
+        return await self.servo.take(supported=supported)
 
     async def servo_release(self) -> dict:
         return await self.servo.release()
@@ -191,8 +191,9 @@ class RadxaHal(Hal):
     async def servo_read(self, sid: int) -> dict:
         return await self.servo.servo_read(sid)
 
-    async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False) -> None:
-        return await self.servo.servo_write(sid, reg, value, eeprom)
+    async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
+                          confirmed: bool = False) -> None:
+        return await self.servo.servo_write(sid, reg, value, eeprom, confirmed)
 
     async def servo_torque(self, on: bool, ids: list[int] | None = None) -> None:
         return await self.servo.servo_torque(on, ids)

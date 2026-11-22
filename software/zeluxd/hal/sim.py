@@ -74,7 +74,7 @@ class SimHal(Hal):
             await asyncio.sleep(period)
 
     # ---------------- 舵机 ----------------
-    async def servo_take(self) -> None:
+    async def servo_take(self, supported: bool = False) -> None:
         self.bus_taken = True
         self.log.info("模拟：已接管舵机总线")
 
@@ -87,7 +87,8 @@ class SimHal(Hal):
                 "volt": round(self.volt[sid], 2), "temp": round(self.temp[sid], 1),
                 "torque": self.torque[sid], "offset": 0, "speed": 0}
 
-    async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False) -> None:
+    async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
+                          confirmed: bool = False) -> None:
         if reg == 41:          # 目标位置
             self.goal[sid] = float(self.clamp(value, 0, 4095))
         elif reg == 40:        # 扭矩开关
