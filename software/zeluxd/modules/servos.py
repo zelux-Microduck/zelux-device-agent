@@ -49,24 +49,30 @@ DANGER: dict[int, str] = dict(_DANGER) or {
 }
 
 # 官方姿势（弧度）。顺序同 JOINT_IDS。
-POSES: dict[str, list[float]] = {
-    "zero": [0.0] * 15,
-    "stand": [0, -0.0873, -0.4579, -0.0049, 0.453, 0.3491, 0.3491, 0, 0, 0, 0,
-              0.0873, 0.4579, 0.0049, -0.453],
-    "sit": [0, 0, -0.5236, 1.0472, 0, 0.5, 1.6, 0, 0, 0, 0, 0, 0.5236, -1.0472, 0],
-    "fold": [0, 0, 1.57, 1.57, 0, 1, 1, 0, 0, 0, 0, 0, -1.57, -1.57, 0],
+POSES: dict[str, dict[int, float]] = {
+    "zero": {sid: 0.0 for sid in JOINT_IDS},
+    "stand": {20: 0, 21: -0.0873, 22: -0.4579, 23: -0.0049, 24: 0.453,
+              30: 0.3491, 31: 0.3491, 32: 0, 33: 0, 34: 0,
+              10: 0, 11: 0.0873, 12: 0.4579, 13: 0.0049, 14: -0.453},
+    "sit": {20: 0, 21: 0, 22: -0.5236, 23: 1.0472, 24: 0,
+            30: 0.5, 31: 1.6, 32: 0, 33: 0, 34: 0,
+            10: 0, 11: 0, 12: 0.5236, 13: -1.0472, 14: 0},
+    "fold": {20: 0, 21: 0, 22: 1.57, 23: 1.57, 24: 0,
+             30: 1, 31: 1, 32: 0, 33: 0, 34: 0,
+             10: 0, 11: 0, 12: -1.57, 13: -1.57, 14: 0},
 }
 
 # 姿势到位速度：太快会甩、太慢用户以为没反应。900 步/秒约 0.5 s 走完半个行程。
 POSE_SPEED = 900
 
 
-def pose_ticks(name: str) -> list[int]:
+def pose_ticks(name: str, directions: dict[int, int] | None = None) -> list[int]:
     """姿势名 → 15 个刻度值。超出 0–4095 的直接夹住（姿势表是理论值，真机有限位）。"""
     rad = POSES.get(name)
     if rad is None:
         raise unsupported(f"没有「{name}」这个姿势，只有 {'/'.join(POSES)}")
-    return [max(0, min(4095, int(round(CENTER + r * TICKS_PER_RAD)))) for r in rad]
+    directions = directions or {sid: 1 for sid in JOINT_IDS}
+    return [max(0, min(4095, int(round(CENTER + directions[sid] * rad.get(sid, 0.0) * TICKS_PER_RAD)))) for sid in JOINT_IDS]
 
 
 def _load_json(path: Path, default: dict) -> dict:
@@ -92,6 +98,7 @@ class Module(BaseModule):
         d = Path(self.config.state_dir)
         self.draft_path = d / "servos_draft.json"
         self.calib_path = d / "servo_calib.json"
+        self.center_backup_path = d / "servo_center_backup.json"
         self._draft: dict = _load_json(self.draft_path, {})
         if not self._draft:
             self._draft = {"ts": 0.0, "items": {}, "prev": None, "writes": []}
@@ -130,6 +137,11 @@ class Module(BaseModule):
         snap.setdefault("online", 0)
         snap.setdefault("items", [])
         snap.setdefault("bus", "shared")
+        part = getattr(self.hal, "servo", self.hal)
+        snap["capabilities"] = {
+            "single_goal": callable(getattr(part, "servo_goal", None)),
+            "center": all(callable(getattr(part, name, None)) for name in ("center_backup", "center_servos", "restore_center_backup")),
+        }
         snap["draft"] = self._draft_summary()
         saved_items = self._calib.get("items") or {}
         saved_ids = set()
@@ -189,6 +201,14 @@ class Module(BaseModule):
             return await self._write(args)
         if op == "trim":
             return await self._trim(args)
+        if op == "goal":
+            return await self._goal(args)
+        if op == "center_plan":
+            return await self._center_plan(args)
+        if op == "center":
+            return await self._center(args)
+        if op == "center_undo":
+            return await self._center_undo(args)
         if op == "pose":
             return await self._pose(args)
         if op == "torque":
@@ -233,8 +253,11 @@ class Module(BaseModule):
             await self.hal.servo_release()
             self._session = None
             self.ctx.hub.posture = "holding"
-            self.log_event("已交还舵机总线（舵机仍保持住，不会卸力）")
-            return {"ok": True, "session": None, "note": "舵机保持在当前位置"}
+            note = ("已退出 robotd 舵机调试；策略保持关闭，当前是否保持取决于扭矩状态"
+                    if (self.hal.snapshot_servos() or {}).get("source") == "robotd"
+                    else "舵机保持在当前位置")
+            self.log_event("已退出舵机调试会话（姿态保持，不会卸力）")
+            return {"ok": True, "session": None, "note": note}
         if sub not in ("status", "", None):
             raise unsupported(f"bus 只有 take/release/status，收到 {sub}")
         snap = self.hal.snapshot_servos() or {}
@@ -266,13 +289,13 @@ class Module(BaseModule):
         except (KeyError, TypeError, ValueError):
             raise ZeluxError("写寄存器要带 id / reg / value", "denied") from None
 
-        confirmed = args.get("confirm") is True
-        if reg in DANGER and not confirmed:
-            # Explain the consequence before the operator confirms a persistent or hazardous edit.
-            raise denied(f"寄存器 {reg} 是危险寄存器，改了会出事：{DANGER[reg]}。"
+        if (reg in DANGER or args.get("eeprom")) and args.get("confirm") is not True:
+            # 这里故意把后果写全：让人在点确认之前就知道会坏在哪
+            raise denied(f"寄存器 {reg} 是危险寄存器，改了会出事：{DANGER.get(reg, '写入会掉电保持')}。"
                          f"确实要改请带 confirm:true")
+
         await self.hal.servo_write(sid, reg, value, bool(args.get("eeprom", False)),
-                                   confirmed=confirmed)
+                                   confirmed=args.get("confirm") is True)
         self._touch(sid, reg, value)
         self._save_draft()
         self.log_event(f"{sid} 号 寄存器 {reg} ← {value}")
@@ -288,7 +311,22 @@ class Module(BaseModule):
             raise ZeluxError(f"{sid} 不是这台鸭子的关节（只有 {JOINT_IDS}）", "denied")
         return sid
 
-    # ---------------- 0 位微调 ----------------
+    # ---------------- 滑块目标 / 0 位微调 ----------------
+    async def _goal(self, args: dict) -> dict:
+        self._need_session()
+        sid = self._sid(args)
+        try:
+            pos = int(args["pos"])
+        except (KeyError, TypeError, ValueError):
+            raise denied("拖动目标需要整数 pos（0–4095）") from None
+        if not 0 <= pos <= 4095:
+            raise denied("拖动目标 pos 必须在 0–4095")
+        setter = getattr(self.hal, "servo_goal", None)
+        if setter is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "servo_goal", None)):
+            raise unsupported("当前舵机驱动不支持单颗拖动")
+        result = await setter(sid, pos)
+        return {"ok": True, **(result or {"id": sid, "pos": pos})}
+
     async def _trim(self, args: dict) -> dict:
         self._need_session()
         sid = self._sid(args)
@@ -319,13 +357,119 @@ class Module(BaseModule):
         if setter:
             await setter(sid, ticks)
         else:
-            await self.hal.servo_write(sid, R_OFFSET, ticks & 0xFFFF, True, confirmed=True)
+            await self.hal.servo_write(sid, R_OFFSET, ticks, True, confirmed=True)
+
+    # ---------------- 中位校准 ----------------
+    def _ids(self, args: dict) -> list[int]:
+        raw = args.get("ids")
+        if raw is None:
+            return list(JOINT_IDS)
+        if not isinstance(raw, (list, tuple)):
+            raise denied("ids 必须是舵机 ID 数组")
+        ids = []
+        for value in raw:
+            try:
+                sid = int(value)
+            except (TypeError, ValueError):
+                raise denied(f"舵机 ID {value!r} 不是整数") from None
+            if sid not in JOINT_IDS:
+                raise denied(f"{sid} 不是这台鸭子的舵机 ID")
+            if sid not in ids:
+                ids.append(sid)
+        if not ids:
+            raise denied("至少选择一颗舵机")
+        return ids
+
+    async def _center_plan(self, args: dict) -> dict:
+        self._need_session()
+        ids = self._ids(args)
+        rows = []
+        for sid in ids:
+            rec = await self.hal.servo_read(sid)
+            pos = int(rec.get("pos"))
+            rows.append({"id": sid, "name": JOINT_NAMES[JOINT_IDS.index(sid)], "pos": pos,
+                         "target": CENTER, "offset": int(rec.get("offset", 0) or 0),
+                         "torque": bool(rec.get("torque")),
+                         "diff_deg": round((CENTER - pos) * 360 / 4096, 1)})
+        return {"ok": True, "target": CENTER, "rows": rows,
+                "warning_deg": 30, "can_undo": self.center_backup_path.exists()}
+
+    async def _center(self, args: dict) -> dict:
+        self._need_session()
+        if args.get("confirm") is not True:
+            raise denied("中位校准会写舵机 EEPROM；请先预览并带 confirm:true 确认")
+        ids = self._ids(args)
+        center = getattr(self.hal, "center_servos", None)
+        backup_reader = getattr(self.hal, "center_backup", None)
+        if center is None or backup_reader is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "center_servos", None)):
+            raise unsupported("当前舵机驱动不支持 HD-1910 中位校准")
+        previous = _load_json(self.center_backup_path, {})
+        if self.center_backup_path.exists() and previous.get("status") != "complete":
+            raise denied("已有未完成中位校准备份：请先恢复，不能覆盖失败或中断的备份")
+        backup = await backup_reader(ids)
+        original = dict(previous.get("backup") or {})
+        for key, row in backup.items():
+            original.setdefault(str(key), row)  # Preserve the first pre-calibration state for undo.
+        record = {"ts": time.time(), "target": CENTER, "ids": sorted(int(key) for key in original),
+                  "status": "prepared", "backup": original,
+                  "results": dict(previous.get("results") or {})}
+        _write_json(self.center_backup_path, record)
+        try:
+            result = await center(ids, CENTER, backup)
+        except Exception as exc:
+            record["status"] = "failed"
+            record["error"] = str(exc)
+            _write_json(self.center_backup_path, record)
+            raise
+        record["status"] = "complete"
+        record["results"].update({str(k): v for k, v in result.get("results", {}).items()})
+        _write_json(self.center_backup_path, record)
+        for sid in ids:
+            item = self._item(sid)
+            item["offset"] = int(record["results"].get(str(sid), {}).get("offset_after", item.get("offset", 0)))
+            item["centered"] = True
+            item["touched"] = True
+        self._save_draft()
+        self.log_event(f"中位校准完成：{len(ids)} 颗当前位置已设为 {CENTER}")
+        return {"ok": True, "centered": ids, "target": CENTER, "results": record["results"],
+                "backup_path": str(self.center_backup_path)}
+
+    async def _center_undo(self, args: dict) -> dict:
+        self._need_session()
+        if args.get("confirm") is not True:
+            raise denied("恢复偏移会写 EEPROM，请确认机体已固定支撑并带 confirm:true")
+        record = _load_json(self.center_backup_path, {})
+        backup = record.get("backup") or {}
+        if not backup:
+            raise denied("没有可撤销的中位校准备份")
+        restore = getattr(self.hal, "restore_center_backup", None)
+        if restore is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "restore_center_backup", None)):
+            raise unsupported("当前舵机驱动不支持恢复中位备份")
+        result = await restore(backup)
+        # Preserve original evidence for every completed restore, not only
+        # exceptional encodings. Archive must succeed before removing activity.
+        archive = self.center_backup_path.with_name(f"servo_center_backup.restored-{time.time_ns()}.json")
+        _write_json(archive, record)
+        result["backup_archive"] = str(archive)
+        self.center_backup_path.unlink(missing_ok=True)
+        for sid in result.get("restored", []):
+            item = self._item(int(sid))
+            item["offset"] = int(backup[str(sid)]["offset"])
+            item.pop("centered", None)
+            item["touched"] = True
+        self._save_draft()
+        self.log_event(f"已撤销中位校准：恢复 {len(result.get('restored', []))} 颗舵机偏移")
+        return {"ok": True, **result}
 
     # ---------------- 官方姿势 ----------------
     async def _pose(self, args: dict) -> dict:
         self._need_session()
         name = str(args.get("name") or args.get("pose") or "")
-        ticks = pose_ticks(name)
+        snapshot = self.hal.snapshot_servos() or {}
+        directions = {int(row["id"]): row.get("model_direction") for row in snapshot.get("items", [])}
+        if snapshot.get("source") == "robotd" and any(directions.get(sid) not in (-1, 1) for sid in JOINT_IDS):
+            raise unsupported("robotd 尚未提供完整关节方向，请更新配套版本；不能猜测方向执行姿势")
+        ticks = pose_ticks(name, directions if snapshot.get("source") == "robotd" else None)
         goals = dict(zip(JOINT_IDS, ticks))
         # 先加力再下目标：反过来会看到"先塌一下再抬起来"
         await self.hal.servo_torque(True)
@@ -339,8 +483,10 @@ class Module(BaseModule):
                 "speed": POSE_SPEED}
 
     async def _torque(self, args: dict) -> dict:
-        self._need_session()
         on = bool(args.get("on", True))
+        # 卸力/急停必须随时可用；只有“加力”才要求已进入调试会话。
+        if on:
+            self._need_session()
         ids = args.get("ids")
         ids = [int(i) for i in ids] if ids else None
         await self.hal.servo_torque(on, ids)
@@ -376,7 +522,7 @@ class Module(BaseModule):
         self._snapshot()
         item = self._item(sid)
         if reg == R_OFFSET:
-            item["offset"] = value - 65536 if value > 32767 else value
+            item["offset"] = value
         elif reg == R_PHASE:
             item["phase"] = value
             item["direction"] = -1 if value & 0x01 else 1
@@ -405,10 +551,7 @@ class Module(BaseModule):
             try:
                 if "offset" in item:
                     await self._apply_offset(int(sid), int(item["offset"]))
-                if "direction" in item:
-                    setter = getattr(self.hal, "set_direction", None)
-                    if setter:
-                        await setter(int(sid), int(item["direction"]))
+                # direction 是模型坐标的软件方向，不写舵机相位寄存器。相位只能从高级寄存器工具显式修改。
             except ZeluxError as exc:
                 self.log_event(f"撤销时 {sid} 号没写回去：{exc.message}", level="warning")
         self._draft["items"] = restored
@@ -438,13 +581,10 @@ class Module(BaseModule):
             try:
                 if "offset" in item:
                     await self._apply_offset(sid_i, int(item["offset"]))
-                setter = getattr(self.hal, "set_direction", None)
-                if "direction" in item and setter:
-                    await setter(sid_i, int(item["direction"]))
+                # 软件方向仅保存到标定文件；不能把 -1 错写成舵机相位 bit0。
                 for key, reg in (("min", R_MIN), ("max", R_MAX)):
                     if key in item:
-                        await self.hal.servo_write(sid_i, reg, int(item[key]), True,
-                                                   confirmed=True)
+                        await self.hal.servo_write(sid_i, reg, int(item[key]), True, confirmed=True)
                 applied.append(sid_i)
             except ZeluxError as exc:
                 raise hardware(f"{sid} 号写不进去（{exc.message}），先检查这颗的线再重新落盘") from None

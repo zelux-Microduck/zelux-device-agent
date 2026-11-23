@@ -21,6 +21,14 @@ class ServoDevice(Protocol):
 
 
 @runtime_checkable
+class ServoCenterDevice(ServoDevice, Protocol):
+    async def servo_goal(self, sid: int, pos: int) -> dict: ...
+    async def center_backup(self, ids: list[int]) -> dict: ...
+    async def center_servos(self, ids: list[int], target: int = 2048, backup: dict | None = None) -> dict: ...
+    async def restore_center_backup(self, backup: dict) -> dict: ...
+
+
+@runtime_checkable
 class TofDevice(Protocol):
     def snapshot_tof(self) -> dict: ...
 
@@ -39,4 +47,3 @@ class FanDevice(Protocol):
 @runtime_checkable
 class ImuDevice(Protocol):
     def snapshot_imu(self) -> dict: ...
-

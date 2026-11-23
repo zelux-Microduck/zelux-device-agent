@@ -22,10 +22,10 @@ from pathlib import Path
 from zeluxd.hal.base import JOINT_IDS
 from zeluxd.hal.radxa_imu import (accel_to_roll_pitch, complementary, spread,
                                   wrap180, yaw_step)
-from zeluxd.hal.radxa_servo import (MAX_SPEED, FakeLink, ServoProto, checksum,
-                                    decode_load, decode_speed, encode_reg,
-                                    encode_speed, frame, rad_to_tick,
-                                    sync_write_frame, tick_to_rad)
+from zeluxd.hal.radxa_servo import (CENTER, MAX_SPEED, FakeLink, ServoProto, checksum,
+                                    decode_load, decode_signed_magnitude, decode_speed,
+                                    encode_reg, encode_signed_magnitude, encode_speed,
+                                    frame, rad_to_tick, sync_write_frame, tick_to_rad)
 from zeluxd.modules.imu import Module as ImuModule
 from zeluxd.modules.servos import POSES, pose_ticks
 
@@ -52,12 +52,12 @@ def test_write_frame_bytes():
 
 
 def test_sync_write_layout():
-    items = [(sid, struct.pack("<H", 2048) + encode_speed(900)) for sid in JOINT_IDS]
-    f = sync_write_frame(41, 4, items)
-    assert f[:5] == bytes((0xFF, 0xFF, 0xFE, 81, 0x83)), "SYNC_WRITE 头/长度不对"
-    assert f[5:9] == struct.pack("<HH", 41, 4), "必须是 2 字节地址 + 2 字节长度"
-    assert len(f) == 4 + f[3] == 85
-    assert [f[9 + 5 * i] for i in range(15)] == JOINT_IDS
+    items = [(sid, struct.pack("<H", 2048)) for sid in JOINT_IDS]
+    f = sync_write_frame(42, 2, items)
+    assert f[:5] == bytes((0xFF, 0xFF, 0xFE, 49, 0x83)), "SYNC_WRITE 头/长度不对"
+    assert f[5:7] == bytes((42, 2)), "飞特协议必须是 1 字节地址 + 1 字节长度"
+    assert len(f) == 4 + f[3] == 53
+    assert [f[7 + 3 * i] for i in range(15)] == JOINT_IDS
     assert f[-1] == checksum(f[2:-1])
 
 
@@ -85,8 +85,9 @@ def test_load_decode():
     assert decode_load(0x0400 | 120) == -12.0
 
 
-def test_offset_twos_complement():
-    assert encode_reg(-100, 2) == struct.pack("<H", 0xFF9C)
+def test_offset_signed_magnitude():
+    assert encode_signed_magnitude(-100) == struct.pack("<H", 0x8000 | 100)
+    assert decode_signed_magnitude(0x8000 | 100) == -100
     assert encode_reg(31, 2) == struct.pack("<H", 31)
     assert encode_reg(0x1FF, 1) == b"\xff"      # 1 字节寄存器要截断，不能溢出两字节
 
@@ -109,8 +110,8 @@ def test_fake_bus_roundtrip():
     assert rec["volt"] == 7.8 and rec["temp"] == 32
     assert rec["torque"] is False
 
-    # 写目标位置：现值不动，等"走到"才动
-    assert proto.write(10, 41, struct.pack("<H", 3000))
+    # 写目标位置：HD-1910 地址 42；现值不动，等"走到"才动
+    assert proto.write(10, 42, struct.pack("<H", 3000))
     assert proto.read_servo(10)["pos"] == 2048
     link.settle()
     assert proto.read_servo(10)["pos"] == 3000
@@ -119,11 +120,12 @@ def test_fake_bus_roundtrip():
 def test_fake_bus_sync_write_and_torque():
     link = FakeLink(echo=True)
     proto = ServoProto(link, retries=1, timeout=0.03)
-    proto.sync_write(41, 4, [(10, struct.pack("<H", 2500) + encode_speed(-200))])
+    proto.sync_write(46, 2, [(10, encode_speed(-200))])
+    proto.sync_write(42, 2, [(10, struct.pack("<H", 2500))])
     link.settle()
     rec = proto.read_servo(10)
     assert rec["pos"] == 2500
-    assert link.regs[10][43] == 0x8000 | 200, "负速度要落在 bit15 上"
+    assert link.regs[10][46] == 0x8000 | 200, "负速度要落在 bit15 上"
 
     proto.sync_write(40, 1, [(sid, b"\x01") for sid in JOINT_IDS])
     assert proto.read_servo(10)["torque"] is True
@@ -134,9 +136,19 @@ def test_fake_bus_sync_write_and_torque():
 def test_fake_bus_offset_and_missing():
     link = FakeLink(echo=True)
     proto = ServoProto(link, retries=1, timeout=0.02)
-    proto.write(10, 31, encode_reg(-100, 2))
-    assert proto.read(10, 31, 2) == struct.pack("<H", 0xFF9C)
+    proto.write(10, 31, encode_signed_magnitude(-100))
+    assert proto.read(10, 31, 2) == struct.pack("<H", 0x8000 | 100)
     assert not proto.ping(99), "不在总线上的 ID 必须判为离线"
+
+
+def test_fake_bus_center_calibration():
+    link = FakeLink(echo=True)
+    proto = ServoProto(link, retries=1, timeout=0.03)
+    link.regs[10][56] = 2173
+    assert proto.calibrate_to(10, CENTER)
+    rec = proto.read_servo(10, True)
+    assert rec["pos"] == CENTER
+    assert rec["offset"] == 125
 
 
 def test_echo_is_filtered():
@@ -159,13 +171,13 @@ def test_no_response_when_mute():
 def test_poses():
     assert len(POSES) == 4
     assert pose_ticks("zero") == [2048] * 15
-    stand = pose_ticks("stand")
+    stand = pose_ticks("stand", {sid: -1 for sid in JOINT_IDS})
     assert len(stand) == 15
     assert stand[1] == 1991 and stand[2] == 1749 and stand[4] == 2343
-    sit = pose_ticks("sit")
-    assert sit[3] == 2731 and sit[6] == 3091
-    fold = pose_ticks("fold")
-    assert fold[2] == 3071 and fold[12] == 1025
+    sit = pose_ticks("sit", {sid: -1 for sid in JOINT_IDS})
+    assert sit[3] == 2731 and sit[7] == 2389 and sit[11] == 1005
+    fold = pose_ticks("fold", {sid: -1 for sid in JOINT_IDS})
+    assert fold[2] == 3071 and fold[7] == 1025 and fold[10] == 1396
     for name in POSES:
         assert all(0 <= t <= 4095 for t in pose_ticks(name))
     try:

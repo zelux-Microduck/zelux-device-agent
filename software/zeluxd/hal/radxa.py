@@ -201,6 +201,27 @@ class RadxaHal(Hal):
     async def servo_sync_goal(self, goals: dict[int, int]) -> None:
         return await self.servo.servo_sync_goal(goals)
 
+    async def read_all(self) -> dict:
+        return await self.servo.read_all()
+
+    async def write_goal_batch(self, goals: dict[int, int], speed=None) -> None:
+        return await self.servo.write_goal_batch(goals, speed)
+
+    async def set_offset(self, sid: int, ticks: int) -> None:
+        return await self.servo.set_offset(sid, ticks)
+
+    async def servo_goal(self, sid: int, pos: int) -> dict:
+        return await self.servo.servo_goal(sid, pos)
+
+    async def center_backup(self, ids: list[int]) -> dict:
+        return await self.servo.center_backup(ids)
+
+    async def center_servos(self, ids: list[int], target=2048, backup=None) -> dict:
+        return await self.servo.center_servos(ids, target, backup)
+
+    async def restore_center_backup(self, backup: dict) -> dict:
+        return await self.servo.restore_center_backup(backup)
+
     def snapshot_servos(self) -> dict:
         return self.servo.snapshot_servos()
 

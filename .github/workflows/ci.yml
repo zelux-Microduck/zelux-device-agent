@@ -20,7 +20,7 @@ jobs:
           python -m zeluxd.tests.test_imu_mount_calibration
           python -m zeluxd.tests.test_firmware
           python -m zeluxd.tests.test_servo_proto
-          python -m unittest zeluxd.tests.test_servo_robotd_proxy -v
+          python -m unittest zeluxd.tests.test_servo_robotd_proxy zeluxd.tests.test_servo_merged_features -v
           python -m zeluxd.tests.test_avoid
           python -m zeluxd.tests.test_train_manifest
           python -m zeluxd.tests.test_skills

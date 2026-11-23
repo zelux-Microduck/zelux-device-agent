@@ -70,7 +70,10 @@ class Client:
         self.last_sent = 0.0
 
     def interval(self) -> float:
-        return 0.1 if self.visible else 1.0
+        # 舵机页需要跟上 50 Hz 总线回读；其它可见页面继续 10 Hz，后台页面 1 Hz。
+        if not self.visible:
+            return 1.0
+        return 0.02 if self.focus == "servos" else 0.1
 
     def wants(self, module: str) -> bool:
         """某些模块（如 ToF 大帧）只在对应页面可见时才推全量。"""
@@ -186,13 +189,14 @@ class Hub:
         return root
 
     async def _broadcast_loop(self) -> None:
+        deadline = time.monotonic()
         while not self._stop.is_set():
             try:
                 if self.clients:
                     snap = self.snapshot()
                     now = time.monotonic()
                     for c in list(self.clients):
-                        if now - c.last_sent >= c.interval():
+                        if now - c.last_sent >= c.interval() - 0.001:
                             payload = self._for_client(snap, c)
                             c.last_sent = now
                             try:
@@ -201,7 +205,13 @@ class Hub:
                                 self.clients.discard(c)
             except Exception:
                 log.exception("广播循环出错")
-            await asyncio.sleep(0.1)
+            fast_servo_view = any(c.visible and c.focus == "servos" for c in self.clients)
+            period = 0.02 if fast_servo_view else 0.1
+            deadline += period
+            now = time.monotonic()
+            if deadline < now:
+                deadline = now
+            await asyncio.sleep(max(0, deadline - now))
 
     def _for_client(self, snap: dict, c: Client) -> dict:
         """按页面裁数据：ToF 64 格、舵机 15 行只在需要的页面全量推，省 3G/弱 WiFi 的流量。"""

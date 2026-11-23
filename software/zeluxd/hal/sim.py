@@ -89,7 +89,7 @@ class SimHal(Hal):
 
     async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
                           confirmed: bool = False) -> None:
-        if reg == 41:          # 目标位置
+        if reg == 42:          # 目标位置
             self.goal[sid] = float(self.clamp(value, 0, 4095))
         elif reg == 40:        # 扭矩开关
             self.torque[sid] = bool(value)
@@ -103,6 +103,12 @@ class SimHal(Hal):
             for sid in self.pos:
                 self.goal[sid] = self.pos[sid]
         await asyncio.sleep(0.05)
+
+    async def servo_goal(self, sid: int, pos: int) -> dict:
+        if not self.bus_taken or sid not in JOINT_IDS or not 0 <= pos <= 4095:
+            raise ValueError("invalid or inactive servo goal")
+        self.goal[sid] = float(pos)
+        return {"id": sid, "pos": pos}
 
     async def servo_sync_goal(self, goals: dict[int, int]) -> None:
         for sid, val in goals.items():
