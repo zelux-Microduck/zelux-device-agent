@@ -181,7 +181,7 @@ class Module(BaseModule):
         if not self._connected and not virtual:
             return "插上 USB 手柄，或直接打开网页虚拟手柄拖摇杆"
         if not self._armed:
-            return "推一下摇杆就进入驾驶；Start 键随时急停"
+            return self._note or "先点击启用驾驶；Options 键是急停，不是启动"
         if not self._moving:
             return "摇杆回中了，鸭子站着不动；0.45 秒没指令会自动停车"
         return "推摇杆走，松手即停；Start 键急停"
@@ -210,13 +210,15 @@ class Module(BaseModule):
         if op == "mode":
             return self._op_mode(args)
         if op == "start":
-            return self._op_start()
+            return await self._op_drive({"on": True})
         if op == "skill":
             return await self._op_skill(args)
         raise denied(f"手柄页没有 {op} 这个操作")
 
     # ---------------- 摇杆 ----------------
     def _op_sticks(self, args: dict) -> dict:
+        if self.config.mode == "radxa" and self._armed and self._source == "device":
+            return {"accepted": False, "reason": "实体手柄正在驾驶，请显式启用网页驾驶后接管"}
         seq = args.get("seq")
         if isinstance(seq, float) and seq.is_integer():    # JS 偶尔会把 3 传成 3.0，别为这个拒了
             seq = int(seq)
@@ -245,6 +247,9 @@ class Module(BaseModule):
         rx, ry = self._clamp1(args.get("rx", self._axes["rx"])), self._clamp1(args.get("ry", self._axes["ry"]))
         self._axes.update({"lx": lx, "ly": ly, "rx": rx, "ry": ry})
         self._last_sticks = time.monotonic()
+        if self.config.mode == "radxa" and not self._armed:
+            self._target = (0.0, 0.0, 0.0)
+            return {"accepted": False, "reason": self._note or "请先点击启用驾驶", "seq": seq}
         self._armed = True
 
         # Linux 摇杆往上推是负值，映射成"往前开是正 vx"
@@ -263,7 +268,9 @@ class Module(BaseModule):
         self._wake.set()
 
     async def _op_drive(self, args: dict) -> dict:
-        on = bool(args.get("on", True))
+        on = args.get("on", True)
+        if type(on) is not bool:
+            raise denied("驾驶开关必须是 true 或 false")
         if not on:
             self._armed = False
             self._set_target(0.0, 0.0, 0.0)
@@ -271,7 +278,17 @@ class Module(BaseModule):
             await self._send_speed(0.0, 0.0, 0.0)
             self.log_event("已松开油门，鸭子停住", cat="pad")
             return {"armed": False, "speed": {"vx": 0.0, "vy": 0.0, "wz": 0.0}}
+        if self.config.mode == "radxa":
+            self.inhibit("正在检查 robotd 驾驶条件")
+            try:
+                await self.hal.drive(True)
+            except Exception as exc:
+                self.inhibit(f"无法启用驾驶：{exc}")
+                raise denied(self._note) from exc
+            self.ctx.hub.estop = {"state": "ready", "why": "已显式重新启用驾驶"}
         self._armed = True
+        self._last_sticks = time.monotonic()
+        self._source = "virtual"
         self._note = "已进入驾驶"
         self.log_event("进入驾驶模式：推摇杆走", cat="pad")
         return {"armed": True, "mode": self._mode}
@@ -280,7 +297,6 @@ class Module(BaseModule):
         """停车 ≠ 卸力：只是把速度归零，鸭子还站着。急停请按 Start。"""
         self._set_target(0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
-        self._armed = False
         await self._send_speed(0.0, 0.0, 0.0)
         return {"stopped": True, "note": "已停车（舵机仍然保持，需要卸力请按 Start）"}
 
@@ -293,10 +309,13 @@ class Module(BaseModule):
         self.log_event(f"手柄模式：{mode}", cat="pad")
         return {"mode": mode}
 
-    def _op_start(self) -> dict:
-        """start = 手柄会话上线（武装），与 Start 键的急停是两件事。"""
-        self._armed = True
-        return {"armed": True, "note": "手柄已接管，摇杆可用；Start 键是急停"}
+    def inhibit(self, reason="已停止驾驶，请显式重新启用") -> None:
+        """Clear all queued intent before an emergency or failed request."""
+        self._armed = False
+        self._moving = False
+        self._applied = (0.0, 0.0, 0.0)
+        self._set_target(0.0, 0.0, 0.0)
+        self._note = reason
 
     async def _op_skill(self, args: dict) -> dict:
         name = str(args.get("name") or "").strip()
@@ -485,7 +504,7 @@ class Module(BaseModule):
             self._wake.clear()
             now = time.monotonic()
 
-            if self._moving and self._last_sticks and now - self._last_sticks > HEARTBEAT_S:
+            if self._armed and self._last_sticks and now - self._last_sticks > HEARTBEAT_S:
                 # 心跳失联停车：页面卡死、WiFi 掉线、手指滑出浏览器都靠这一条兜住
                 self._set_target(0.0, 0.0, 0.0)
                 self._applied = (0.0, 0.0, 0.0)
@@ -497,14 +516,12 @@ class Module(BaseModule):
                 self._dirty = False
                 continue
 
-            if not self._dirty:
+            if not self._dirty and not self._armed:
                 continue
             self._dirty = False
             vx, vy, wz = self._target
             if not self._armed:
                 vx = vy = wz = 0.0
-            if (vx, vy, wz) == self._applied:
-                continue
             self._applied = (vx, vy, wz)
             self._moving = any(abs(v) > 1e-4 for v in self._applied)
             await self._send_speed(vx, vy, wz)
@@ -513,8 +530,14 @@ class Module(BaseModule):
         try:
             await asyncio.wait_for(self.hal.move(vx, vy, wz), timeout=0.2)
         except asyncio.TimeoutError:
+            self.inhibit("速度指令超时，已停止驾驶；请检查 robotd 后重新启用")
+            if not any((vx, vy, wz)):
+                self._dirty = False
             self.log_event("速度指令超时（实时层没响应）", level="warning", cat="pad")
         except Exception as exc:
+            self.inhibit(f"速度指令失败，已停止驾驶：{exc}")
+            if not any((vx, vy, wz)):
+                self._dirty = False
             self.log_event(f"速度指令失败：{exc}", level="error", cat="pad")
 
     # ------------------------------------------------------------------ 热插拔

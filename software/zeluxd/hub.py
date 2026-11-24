@@ -252,12 +252,18 @@ class Hub:
         return result
 
     async def relax(self) -> dict:
+        pad = self.modules.get("pad")
+        if callable(getattr(pad, "inhibit", None)):
+            pad.inhibit("已请求急停，请勿自动恢复驾驶")
         self.estop = {"state": "pending", "why": "正在卸力"}
         try:
             res = await asyncio.wait_for(self.hal.relax(), timeout=3.0)
         except Exception as exc:
             self.estop = {"state": "unavailable", "why": f"总线没响应：{exc}"}
             return {"ok": False, "error": self.estop["why"], "state": "unavailable"}
+        if isinstance(res, dict) and res.get("pending") is True:
+            self.estop = {"state": "pending", "why": "robotd 已接受卸力请求，尚未确认硬件执行"}
+            return {"ok": True, "state": "pending", "note": self.estop["why"]}
         self.estop = {"state": "confirmed", "why": "已全部卸力"}
         log.info("急停：全部舵机已卸力  %s", res or "")
         return {"ok": True, "state": "confirmed"}

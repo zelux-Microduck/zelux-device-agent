@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from .base import JOINT_IDS, Hal
+from ..robotd_motion import RobotdMotion
 try:
     # 正式路径：驱动由独立仓库/包发布，Agent 不随驱动版本一起升级。
     from zelux_drivers import create as create_driver, descriptor as driver_descriptor
@@ -69,6 +70,7 @@ class RadxaHal(Hal):
         self._power = {"pct": None, "v": None, "source": "none"}
         self._temp: float | None = None
         self._motion_sock = Path("/run/zelux/motiond.sock")
+        self._robot_motion = RobotdMotion(getattr(ctx.config, "robotd_socket", "/run/robotd.sock"))
         self._tasks: list[asyncio.Task] = []
         self._intent = {"vx": 0.0, "vy": 0.0, "wz": 0.0, "ts": 0.0}
 
@@ -286,9 +288,12 @@ class RadxaHal(Hal):
 
     # ---------------- 运动意图 ----------------
     async def move(self, vx: float, vy: float, wz: float) -> None:
-        """把速度意图交给实时层。没有 motiond 时只记录，不假装动了。"""
+        """The robotd control loop remains the only actuator owner."""
         self._intent = {"vx": vx, "vy": vy, "wz": wz, "ts": time.time()}
-        await self._to_motiond({"t": "move", "vx": vx, "vy": vy, "wz": wz})
+        await self._robot_motion.move(vx, vy, wz)
+
+    async def drive(self, on: bool) -> dict:
+        return await self._robot_motion.drive(on)
 
     async def pose(self, name: str) -> None:
         if await self._to_motiond({"t": "pose", "name": name}):
@@ -308,8 +313,14 @@ class RadxaHal(Hal):
         self.log.warning("没有 motiond：姿势 %s 是直接写舵机摆出来的，没有平衡控制", name)
 
     async def relax(self) -> dict:
-        await self._to_motiond({"t": "relax"})
-        await self.servo.servo_torque(False)
+        self._robot_motion.inhibit()
+        # A maintenance lease uses its existing authenticated channel, never
+        # acquires a new lease or opens the UART merely to emergency-stop.
+        if (self.servo.snapshot_servos() or {}).get("bus") == "taken":
+            await self.servo.servo_torque(False)
+        else:
+            await self._robot_motion.relax()
+            return {"ok": True, "pending": True}
         return {"ok": True, "released": len(JOINT_IDS)}
 
     async def _to_motiond(self, payload: dict) -> bool:
