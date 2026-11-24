@@ -195,6 +195,8 @@ class Module(BaseModule):
         args = args or {}
         if op == "bus":
             return await self._bus(args)
+        if op == "direction":
+            return await self._direction(args)
         if op == "read":
             return await self._read(args)
         if op == "write":
@@ -226,6 +228,52 @@ class Module(BaseModule):
         raise unsupported(f"servos 不支持 {op}")
 
     # ---------------- 总线会话 ----------------
+    async def _direction(self, args: dict) -> dict:
+        """robotd owns both the persistent direction config and its runtime application."""
+        action = args.get("action", "status")
+        if action not in ("status", "save", "restart"):
+            raise denied("软件方向仅支持 status/save/restart")
+        params = {"action": action}
+        if action != "status":
+            if args.get("confirmed") is not True:
+                raise denied("请确认软件方向变更；不会写入舵机相位寄存器")
+            expected = args.get("expected")
+            if not isinstance(expected, list) or len(expected) != 15 or any(type(d) is not int or d not in (-1, 1) for d in expected):
+                raise denied("方向配置已过期或无效，请重新读取")
+            params.update(expected=expected, confirmed=True)
+        if action == "save":
+            sid, direction = args.get("id"), args.get("direction")
+            if type(sid) is not int or sid not in JOINT_IDS or type(direction) is not int or direction not in (-1, 1):
+                raise denied("请选择有效舵机 ID 和软件方向 +1/-1")
+            params.update(servo_id=sid, direction=direction)
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(self.config.robotd_socket)), 3)
+            request = {"jsonrpc": "2.0", "id": 1, "method": "robot.servoDirections", "params": params}
+            writer.write((json.dumps(request) + "\n").encode())
+            await asyncio.wait_for(writer.drain(), 3)
+            line = await asyncio.wait_for(reader.readline(), 6)
+            response = json.loads(line)
+            if not isinstance(response, dict) or response.get("id") != 1:
+                raise hardware("robotd 返回了无效的软件方向响应")
+            if response.get("error"):
+                raise hardware(f"robotd 软件方向接口不可用，请检查配套版本：{response['error'].get('message', '')}")
+            result = response.get("result") or {}
+            if not isinstance(result, dict):
+                raise hardware("robotd 返回了无效的软件方向结果")
+            if result.get("accepted") is not True:
+                raise denied(result.get("reason") or "robotd 未确认方向操作")
+            return result
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            raise hardware(f"无法确认 robotd 软件方向状态，请重新读取，勿重复提交：{exc}") from None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
     async def _bus(self, args: dict) -> dict:
         sub = str(args.get("op", "status"))
         if sub == "take":
