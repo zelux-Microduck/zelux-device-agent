@@ -43,7 +43,8 @@ class Module(BaseModule):
         if stamp != self._sample:
             self._sample, self._sample_at = stamp, time.monotonic()
             self._arrivals.append(self._sample_at)
-        self._frame = {k: frame[k] for k in ("joints", "safety", "t_ns", "control_loop") if k in frame}
+        self._frame = {k: frame[k] for k in (
+            "joints", "leg_ids_mirrored", "safety", "t_ns", "loop", "control_loop", "move", "policy", "execution") if k in frame}
         self._error = ""
 
     def state(self):

@@ -123,6 +123,8 @@ class RobotdImu:
         return {"schema": "zelux.studio-imu-management/v1", "available": fresh,
                 "catalog": catalog, "runtime": runtime, "pending_restart": pending,
                 "sensor": sensor, "simulated": simulated, "age_s": age,
+                # Robotd owns execution truth; never infer readiness from calibration.
+                "execution": health.get("execution") if isinstance(health.get("execution"), dict) else None,
                 "ready": fresh and not simulated and ticking and sensor.get("ready") is True,
                 "restart_safe": fresh and not simulated and status.get("restart", {}).get("safe") is True,
                 "error": self._error if fresh or self._error else "robotd 状态已过期，请刷新",

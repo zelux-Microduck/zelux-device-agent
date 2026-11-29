@@ -968,6 +968,8 @@ class RadxaServo:
                               "model_direction": row.get("model_direction"),
                               "torque": bool(row.get("torque", False))})
         self._cache = self._compose(items, taken=True)
+        if not self.sim and type(payload.get("leg_ids_mirrored")) is bool:
+            self._cache["leg_ids_mirrored"] = payload["leg_ids_mirrored"]
         return self._cache
 
     def _compose(self, items: list[dict], taken: bool = True) -> dict:

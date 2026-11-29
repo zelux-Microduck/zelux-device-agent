@@ -4,8 +4,9 @@ import importlib.machinery
 import importlib.util
 import tempfile
 import unittest
+import sys
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from types import SimpleNamespace
 
 from zeluxd.modules.fan import Module
@@ -20,6 +21,7 @@ except ImportError:
 
 
 @unittest.skipIf(create is None, "independent driver package is not installed")
+@unittest.skipIf(sys.platform == 'win32', "fanctl uses Unix fcntl; cross-layer suite runs on Linux")
 class CrossLayerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         path = Path(__file__).resolve().parents[4] / "zelux-fan" / "fanctl"
@@ -41,11 +43,21 @@ class CrossLayerTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.pwm_patch.stop)
         self.controller = self.service.Controller({"fan": {"inventory_file": str(self.root / "inventory.json")}})
         self.instance = {"id": "fan-mwnrt89v-1", "name": "Cooling", "enabled": True,
+                         "pwm_pin": "radxa-zero3w-pin21-pwm12-m1",
                          "pwm": {"chip": 0, "channel": 0}, "period_ns": 40000,
                          "driver_id": "zelux.fan.radxa-pwm", "tach_gpio": None,
                          "pulses_per_rev": 2}
+        # Fake the device-tree/sysfs readiness probe; keep both production mapping gates.
+        readiness = patch.object(self.controller, '_pwm_readiness', return_value={
+            'mapped_pins': [{'id': self.instance['pwm_pin'], 'ready': True,
+                             'chip': 0, 'channel': 0}]})
+        readiness.start()
+        self.addCleanup(readiness.stop)
 
     def agent(self, driver):
+        # Fake the separate device-tree setup service, not Agent's readiness gate.
+        driver.pwm_setup = AsyncMock(return_value={"pwm_setup": {"mapped_pins": [{
+            "id": self.instance["pwm_pin"], "ready": True, "chip": 0, "channel": 0}]}})
         hal = SimpleNamespace(fan=driver, snapshot_fan=driver.snapshot_fan, snapshot_temp=lambda: None)
         config = SimpleNamespace(mode="radxa", state_dir=None)
         return Module(SimpleNamespace(hal=hal, config=config,

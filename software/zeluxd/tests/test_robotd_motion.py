@@ -12,23 +12,267 @@ from zeluxd.hub import Hub
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hal_shutdown_closes_driver_without_requesting_motion(self):
+        hal = object.__new__(RadxaHal)
+        hal._robot_motion = SimpleNamespace(close=AsyncMock())
+        hal._tasks = []
+        hal.servo = hal.imu = hal.tof = hal.fan = hal.camera = None
+        await hal.stop()
+        hal._robot_motion.close.assert_awaited_once()
+
+    async def test_cancelled_exit_still_has_owner_for_disconnect_cleanup(self):
+        pad = self.session_pad()
+        pad._drive_owner, pad._drive_generation, pad._armed = 'web', 1, True
+        entered = asyncio.Event()
+        calls = 0
+        async def stop(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                entered.set()
+                await asyncio.Future()
+        pad._send_speed = stop
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        exiting = asyncio.create_task(pad._op_drive({
+            'on': False, '_client_session': 'web', 'lease_generation': 1}))
+        await asyncio.wait_for(entered.wait(), 1)
+        exiting.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await exiting
+        await pad.disconnect_session('web')
+        pad.hal.drive.assert_awaited_once_with(False)
+        self.assertIsNone(pad._drive_owner)
+
+    async def test_repeated_completed_exit_is_read_only(self):
+        client = RobotdMotion('/test')
+        client.call = AsyncMock(return_value={'execution': {
+            'profile': 'hd1910-walk-v2', 'policy_enabled': False, 'fault': None}})
+        self.assertTrue((await client.drive(False))['accepted'])
+        client.call.assert_awaited_once_with('robot.health')
+        pad = self.session_pad()
+        pad._drive_generation, pad._drive_state = 9, 'off'
+        self.assertTrue((await pad._op_drive({'on': False, 'lease_generation': 8,
+                                            '_client_session': 'old'}))['already_off'])
+        pad._send_speed.assert_not_awaited()
+        pad._drive_owner = 'new'
+        with self.assertRaises(Exception):
+            await pad._op_drive({'on': False, 'lease_generation': 8, '_client_session': 'old'})
+
+    async def test_old_speed_failure_cannot_inhibit_new_owner(self):
+        pad = self.session_pad()
+        pad._drive_owner = 'old'
+        entered, release = asyncio.Event(), asyncio.Event()
+        async def move(*args):
+            entered.set()
+            await release.wait()
+            raise RuntimeError('old connection failed')
+        pad.hal = SimpleNamespace(move=move)
+        pending = asyncio.create_task(Pad._send_speed(pad, .1, 0, 0))
+        await asyncio.wait_for(entered.wait(), 1)
+        pad._drive_generation += 1
+        pad._drive_owner, pad._armed, pad._drive_state = 'new', True, 'ready'
+        release.set()
+        await pending
+        self.assertEqual(pad._drive_owner, 'new')
+        self.assertTrue(pad._armed)
+
+    async def test_queued_speed_cannot_cross_control_epoch(self):
+        client = RobotdMotion('/test')
+        client._drive_writer = object()
+        client._exchange = AsyncMock()
+        await client._drive_rpc_lock.acquire()
+        pending = asyncio.create_task(client.call('robot.move', {'vx': .1}))
+        await asyncio.sleep(0)
+        client.inhibit()
+        client._drive_rpc_lock.release()
+        with self.assertRaisesRegex(RuntimeError, '取代'):
+            await pending
+        client._exchange.assert_not_awaited()
+
+    async def test_queued_superseded_enable_never_acquires_driver_connection(self):
+        client = RobotdMotion('/test')
+        client._drive = AsyncMock(return_value={'accepted': True})
+        await client._control_lock.acquire()
+        old = asyncio.create_task(client.drive(True))
+        await asyncio.sleep(0)
+        current = asyncio.create_task(client.drive(False))
+        await asyncio.sleep(0)
+        client._control_lock.release()
+        with self.assertRaisesRegex(RuntimeError, '取代'):
+            await old
+        await current
+        self.assertEqual(client._drive.await_count, 1)
+        self.assertIs(client._drive.await_args.args[0], False)
+
+    async def test_failed_exit_retires_its_driver_socket(self):
+        client = RobotdMotion('/test')
+        client._drive_writer = object()
+        client.call = AsyncMock(side_effect=[
+            {'execution': {'profile': 'hd1910-walk-v2'}}, RuntimeError('stop timeout')])
+        client._close_driver_session = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, 'stop timeout'):
+            await client.drive(False)
+        client._close_driver_session.assert_awaited_once()
+        self.assertFalse(client.enabled)
+
+    def session_pad(self):
+        pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='radxa')
+        pad._drive_owner, pad._drive_generation = None, 0
+        pad._drive_state, pad._armed, pad._mode = 'off', False, 'drive'
+        pad._seq, pad._source, pad._note = -1, None, ''
+        pad._target = pad._applied = (0., 0., 0.)
+        pad._dirty, pad._last_sticks = False, 0
+        pad._wake = asyncio.Event()
+        pad._limits = {'vx': .45, 'wz': 1.2}
+        pad._send_speed = AsyncMock()
+        pad.ctx = SimpleNamespace(hub=SimpleNamespace(estop={'state': 'pending'}))
+        pad.log_event = lambda *a, **k: None
+        return pad
+
+    async def test_late_enable_reply_or_failure_cannot_overwrite_new_owner(self):
+        for fail in (False, True):
+            pad = self.session_pad()
+            entered, release = asyncio.Event(), asyncio.Event()
+            count = 0
+            async def drive(on):
+                nonlocal count
+                count += 1
+                if count == 1:
+                    entered.set()
+                    await release.wait()
+                    if fail:
+                        raise RuntimeError('old failure')
+                return {'accepted': True}
+            pad.hal = SimpleNamespace(drive=drive)
+            old = asyncio.create_task(pad._op_drive({'on': True, '_client_session': 'old'}))
+            await entered.wait()
+            await pad._op_drive({'on': True, '_client_session': 'new'})
+            release.set()
+            with self.assertRaisesRegex(Exception, '取代'):
+                await old
+            self.assertEqual(pad._drive_owner, 'new')
+            self.assertTrue(pad._armed)
+            self.assertEqual(pad._drive_state, 'ready')
+
+    async def test_enabled_but_stale_or_unarmed_feedback_is_not_ready(self):
+        for change in ({'control_loop': {'last_tick_age_ms': 101}}, {'imu': {'ready': False}},
+                       {'healthy': False}, {'execution': {'policy_enabled': True, 'state': 'holding'}}):
+            client = RobotdMotion('/test')
+            health = {'healthy': True, 'imu': {'ready': True},
+                      'control_loop': {'last_tick_age_ms': 5},
+                      'execution': {'policy_enabled': True, 'state': 'policy', 'driver': {'armed': True}}}
+            health.update(change)
+            client.call = AsyncMock(return_value=health)
+            with self.assertRaisesRegex(RuntimeError, '禁止驾驶'):
+                await client._wait_execution(True, client._epoch)
+            self.assertFalse(client.enabled)
+
     async def test_pad_explicit_enable_resets_estop_only_after_acceptance(self):
         pad = object.__new__(Pad)
         pad.config = SimpleNamespace(mode='radxa')
+        pad._armed = False
+        pad._drive_owner = None
+        pad._drive_generation = 0
+        pad._drive_state = 'off'
+        pad._seq = -1
+        pad._target = pad._applied = (0.0, 0.0, 0.0)
+        pad._dirty = False
+        pad._source = None
+        pad._note = ''
+        pad._last_sticks = 0.0
         pad._mode = 'drive'
         pad.ctx = SimpleNamespace(hub=SimpleNamespace(estop={'state': 'pending'}))
         pad.hal = SimpleNamespace(drive=AsyncMock(side_effect=RuntimeError('missing policy')))
+        pad._send_speed = AsyncMock()
         pad._limits = {'vx': .45, 'wz': 1.2}
         pad._wake = asyncio.Event()
         pad.log_event = lambda *a, **k: None
         with self.assertRaises(Exception):
-            await pad._op_drive({'on': True})
+            await pad._op_drive({'on': True, '_client_session': 'tab-a'})
         self.assertFalse(pad._armed)
         self.assertEqual(pad.ctx.hub.estop['state'], 'pending')
         pad.hal.drive = AsyncMock(return_value={'accepted': True})
-        await pad._op_drive({'on': True})
+        result = await pad._op_drive({'on': True, '_client_session': 'tab-a'})
         self.assertTrue(pad._armed)
+        self.assertIsInstance(result['lease_generation'], int)
         self.assertEqual(pad.ctx.hub.estop['state'], 'ready')
+
+    async def test_web_control_generation_blocks_old_tab_and_late_release(self):
+        pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='radxa')
+        pad._drive_owner = None
+        pad._drive_generation = 0
+        pad._drive_state = 'off'
+        pad._armed = False
+        pad._mode = 'drive'
+        pad._seq = -1
+        pad._target = (0, 0, 0)
+        pad._applied = (0, 0, 0)
+        pad._dirty = False
+        pad._wake = asyncio.Event()
+        pad._limits = {'vx': .45, 'wz': 1.2}
+        pad._source = None
+        pad._note = ''
+        pad._last_sticks = 0
+        pad.ctx = SimpleNamespace(hub=SimpleNamespace(estop={'state': 'ready'}))
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        pad._send_speed = AsyncMock()
+        pad._save = lambda: None
+        pad.log_event = lambda *a, **k: None
+
+        first = await pad._op_drive({'on': True, '_client_session': 'tab-a'})
+        first_generation = first['lease_generation']
+        second = await pad._op_drive({'on': True, '_client_session': 'tab-b'})
+        self.assertGreater(second['lease_generation'], first_generation)
+        with self.assertRaisesRegex(Exception, '不持有驾驶控制权'):
+            await pad._op_drive({'on': False, '_client_session': 'tab-a',
+                                 'lease_generation': first_generation})
+        stale = pad._op_sticks({'_client_session': 'tab-a', 'lease_generation': first_generation,
+                                'seq': 999, 'ly': -1})
+        self.assertFalse(stale['accepted'])
+        self.assertEqual(pad._drive_owner, 'tab-b')
+        self.assertTrue(pad._armed)
+
+    async def test_disconnect_revokes_only_the_owning_web_session(self):
+        pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='radxa')
+        pad._drive_owner = 'tab-b'
+        pad._drive_generation = 9
+        pad._drive_state = 'ready'
+        pad._armed = True
+        pad._set_target = lambda *v: None
+        pad._send_speed = AsyncMock()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        pad._applied = (0, 0, 0)
+        pad.log_event = lambda *a, **k: None
+        await pad.disconnect_session('tab-a')
+        pad.hal.drive.assert_not_awaited()
+        self.assertEqual(pad._drive_owner, 'tab-b')
+
+    async def test_disconnect_of_owner_stops_and_closes_drive(self):
+        pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='radxa')
+        pad._drive_owner = 'tab-a'
+        pad._drive_generation = 4
+        pad._drive_state = 'ready'
+        pad._armed = True
+        pad._target = pad._applied = (.2, 0, 0)
+        pad._dirty = False
+        pad._wake = asyncio.Event()
+        pad._limits = {'vx': .45, 'wz': 1.2}
+        pad._send_speed = AsyncMock()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        pad._set_target = lambda *values: setattr(pad, '_target', values)
+        pad.log_event = lambda *a, **k: None
+        pad._note = ''
+
+        await pad.disconnect_session('tab-a')
+
+        pad._send_speed.assert_awaited_once_with(0.0, 0.0, 0.0)
+        pad.hal.drive.assert_awaited_once_with(False)
+        self.assertIsNone(pad._drive_owner)
+        self.assertFalse(pad._armed)
 
     async def test_pending_estop_is_not_reported_as_confirmed(self):
         hub = object.__new__(Hub)
@@ -40,6 +284,28 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['state'], 'pending')
         self.assertEqual(hub.estop['state'], 'pending')
         self.assertTrue(reasons)
+
+    async def test_hub_relax_retires_driver_before_hal_sends_safety_override(self):
+        events = []
+        hub = object.__new__(Hub)
+        pad = SimpleNamespace(inhibit=lambda reason: events.append('inhibit'))
+        motion = SimpleNamespace(
+            relax_barrier=AsyncMock(side_effect=lambda: events.append('driver-barrier'))
+        )
+
+        async def relax():
+            events.append('robot-relax')
+            return {'pending': True}
+
+        hub.modules = {'pad': pad}
+        hub.hal = SimpleNamespace(
+            _robot_motion=motion,
+            relax=AsyncMock(side_effect=relax),
+        )
+        result = await hub.relax()
+        self.assertEqual(events, ['inhibit', 'driver-barrier', 'robot-relax'])
+        self.assertEqual(result['state'], 'pending')
+        hub.hal.relax.assert_awaited_once()
 
     async def test_constant_velocity_refreshes_without_new_events(self):
         pad = object.__new__(Pad)
@@ -60,6 +326,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stale_input_sends_zero_and_disarms(self):
         pad = object.__new__(Pad)
+        pad._drive_generation = 0
         pad._wake = asyncio.Event()
         pad._limits = {'vx': .45, 'wz': 1.2}
         pad._armed = pad._moving = True
@@ -79,6 +346,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_emergency_cancels_inflight_preflight(self):
         client = RobotdMotion('/test')
+        client._begin_driver_session = AsyncMock()
+        client._close_driver_session = AsyncMock()
         entered = asyncio.Event()
         resume = asyncio.Event()
         methods = []
@@ -104,13 +373,37 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(methods[-1], 'robot.relax')
         self.assertFalse(client.enabled)
 
+    async def test_driver_preflight_failure_releases_socket_lease(self):
+        client = RobotdMotion('/test')
+        client._begin_driver_session = AsyncMock()
+        client._close_driver_session = AsyncMock()
+
+        async def rpc(method, params=None):
+            if method == 'robot.servoSession':
+                return {'active': False}
+            if method == 'robot.health':
+                return {'healthy': True, 'imu': {'ready': True}}
+            if method == 'robot.stop':
+                raise RuntimeError('stop rejected')
+            return {'accepted': True}
+
+        client.call = rpc
+        with self.assertRaisesRegex(RuntimeError, 'stop rejected'):
+            await client.drive(True)
+        client._begin_driver_session.assert_awaited_once()
+        client._close_driver_session.assert_awaited_once()
+        self.assertFalse(client.enabled)
+
     async def test_sticks_cannot_arm_real_robot(self):
         pad = object.__new__(Pad)
         pad.config = SimpleNamespace(mode='radxa')
+        pad._drive_owner = None
+        pad._drive_generation = 0
         pad._seq = -1
         pad._limits = {'vx': .45, 'wz': 1.2}
         pad._axes = dict(lx=0, ly=0, rx=0, ry=0)
         pad._armed = False
+        pad._target = (0, 0, 0)
         pad._note = ''
         pad._wake = asyncio.Event()
         result = pad._op_sticks({'seq': 1, 'ly': -1})
@@ -118,24 +411,65 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(pad._armed)
         self.assertEqual(pad._target, (0, 0, 0))
 
+    async def test_legacy_start_preserves_control_session(self):
+        pad = object.__new__(Pad)
+        pad._op_drive = AsyncMock(return_value={'accepted': True})
+        await pad.cmd('start', {'_client_session': 'tab-a', 'lease_generation': 7, 'on': False})
+        pad._op_drive.assert_awaited_once_with(
+            {'_client_session': 'tab-a', 'lease_generation': 7, 'on': True})
+
+    async def test_stick_frames_clear_missing_axes_and_bound_all_motion(self):
+        pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='sim')
+        # Exercise legacy cached limits as well as current defaults.
+        pad._limits = {'vx': .6, 'wz': 1.5}
+        pad._axes = dict(lx=1, ly=-1, rx=1, ry=1)
+        pad._seq = -1
+        pad._armed = True
+        pad._wake = asyncio.Event()
+        pad._mode = 'drive'
+        result = pad._op_sticks({'seq': 1, 'lx': -1, 'ly': -1, 'rx': -1})
+        self.assertTrue(result['accepted'])
+        self.assertEqual(pad._target, (.4, .3, 1.0))
+        self.assertEqual(result['speed'], {'vx': .4, 'vy': .3, 'wz': 1.0})
+        pad._op_sticks({'seq': 2, 'ly': -.5})
+        self.assertGreater(pad._target[0], 0)
+        self.assertEqual(pad._target[1:], (0, 0))
+        self.assertEqual(pad._axes['lx'], 0)
+        pad._op_sticks({'seq': 3})
+        self.assertEqual(pad._target, (0, 0, 0))
+        pad._op_sticks({'seq': 4, 'ly': float('nan'), 'rx': float('inf')})
+        self.assertEqual(pad._target, (0, 0, 0))
+
+    async def test_saved_limits_are_clamped_and_nonfinite_limits_rejected(self):
+        from zeluxd.modules.pad import HARD_VX, HARD_WZ, LIMIT_VX, LIMIT_WZ
+        self.assertEqual(Pad._lim(.6, LIMIT_VX, HARD_VX), .4)
+        self.assertEqual(Pad._lim(1.5, LIMIT_WZ, HARD_WZ), 1.0)
+        self.assertEqual(Pad._lim(.2, LIMIT_VX, HARD_VX), .2)
+        self.assertEqual(Pad._lim(float('nan'), LIMIT_VX, HARD_VX), LIMIT_VX)
+
     async def test_releasing_stick_stops_without_revoking_drive(self):
         pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='sim')
         pad._limits = {'vx': .45, 'wz': 1.2}
         pad._wake = asyncio.Event()
         pad._armed = True
         pad._target = (.2, 0, 0)
         pad._send_speed = AsyncMock()
-        await pad._op_stop()
+        await pad._op_stop({})
         self.assertTrue(pad._armed)
         self.assertEqual(pad._target, (0, 0, 0))
         pad._send_speed.assert_awaited_once_with(0, 0, 0)
 
     async def test_pad_failure_clears_queued_motion(self):
         pad = object.__new__(Pad)
+        pad.config = SimpleNamespace(mode='sim')
         pad.hal = SimpleNamespace(move=AsyncMock(side_effect=RuntimeError('missing policy')))
         pad._limits = {'vx': .45, 'wz': 1.2}
         pad._wake = asyncio.Event()
         pad._armed = True
+        pad._drive_owner = None
+        pad._drive_generation = 0
         pad._target = pad._applied = (.3, 0, 0)
         pad.log_event = lambda *a, **k: None
         await pad._send_speed(.3, 0, 0)
@@ -179,13 +513,117 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_enable_clears_old_twist_and_maps_velocity(self):
         client = RobotdMotion('/test')
+        async def begin_session():
+            return await client.call('robot.driverSession', {'on': True})
+        client._begin_driver_session = AsyncMock(side_effect=begin_session)
+        client._close_driver_session = AsyncMock()
         client.call = AsyncMock(side_effect=[{'active': False}, {'healthy': True, 'imu': {'ready': True}},
-                                            {'accepted': True}, {'accepted': True}, {'accepted': True}])
+                                            {'accepted': True}, {'accepted': True}, {'accepted': True},
+                                            {'healthy': True, 'imu': {'ready': True},
+                                             'control_loop': {'last_tick_age_ms': 10},
+                                             'execution': {'policy_enabled': True, 'state': 'policy',
+                                                           'driver': {'armed': True}, 'fault': None}},
+                                            {'accepted': True}])
         await client.drive(True)
         await client.move(.1, -.2, .3)
         self.assertEqual([c.args[0] for c in client.call.await_args_list],
-                         ['robot.servoSession', 'robot.health', 'robot.stop', 'robot.enable', 'robot.move'])
+                         ['robot.servoSession', 'robot.health', 'robot.driverSession', 'robot.stop', 'robot.enable',
+                          'robot.health', 'robot.move'])
         self.assertEqual(client.call.await_args.args[1], {'vx': .1, 'vy': -.2, 'vyaw': .3})
+
+    async def test_drive_exit_stops_then_disables_and_confirms_policy_off(self):
+        client = RobotdMotion('/test')
+        client.enabled = True
+        client._drive_reader = object()
+        client._drive_writer = object()
+        client._close_driver_session = AsyncMock()
+        client.call = AsyncMock(side_effect=[{'execution': {'profile': 'hd1910-walk-v2'}},
+                                            {'accepted': True}, {'accepted': True},
+                                            {'execution': {'policy_enabled': False,
+                                                           'state': 'limp', 'fault': None}},
+                                            {'accepted': True}])
+        result = await client.drive(False)
+        self.assertEqual([c.args[0] for c in client.call.await_args_list],
+                         ['robot.health', 'robot.stop', 'robot.enable', 'robot.health',
+                          'robot.driverSession'])
+        self.assertEqual(client.call.await_args_list[2].args[1], {'on': False})
+        self.assertFalse(client.enabled)
+        self.assertFalse(result['execution']['policy_enabled'])
+
+    async def test_exit_does_not_disable_unknown_profile_that_may_return_home(self):
+        client = RobotdMotion('/test')
+        client.enabled = True
+        client.call = AsyncMock(return_value={'execution': {'profile': 'native'}})
+        with self.assertRaisesRegex(RuntimeError, 'walk-v2'):
+            await client.drive(False)
+        self.assertEqual([call.args[0] for call in client.call.await_args_list], ['robot.health'])
+        self.assertFalse(client.enabled)
+
+    async def test_exit_refuses_when_the_robotd_driver_socket_was_lost(self):
+        client = RobotdMotion('/test')
+        client.enabled = True
+        client.call = AsyncMock(return_value={'execution': {'profile': 'hd1910-walk-v2'}})
+        with self.assertRaisesRegex(RuntimeError, '连接已断开'):
+            await client.drive(False)
+        client.call.assert_awaited_once_with('robot.health')
+
+    async def test_enable_is_not_reported_success_when_robotd_never_confirms(self):
+        client = RobotdMotion('/test')
+        async def rpc(method, params=None):
+            if method == 'robot.servoSession': return {'active': False}
+            if method == 'robot.health':
+                if not hasattr(rpc, 'preflight_done'):
+                    rpc.preflight_done = True
+                    return {'healthy': True, 'imu': {'ready': True}}
+                return {'execution': {'policy_enabled': False, 'state': 'limp', 'fault': None}}
+            return {'accepted': True}
+        client.call = rpc
+        async def begin_session():
+            return await client.call('robot.driverSession', {'on': True})
+        client._begin_driver_session = AsyncMock(side_effect=begin_session)
+        client._close_driver_session = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, '确认策略启用超时'):
+            await client.drive(True)
+        self.assertFalse(client.enabled)
+
+    async def test_drive_exit_epoch_blocks_inflight_enable(self):
+        client = RobotdMotion('/test')
+        client._drive_reader = object()
+        client._drive_writer = object()
+        client._close_driver_session = AsyncMock()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        methods = []
+        async def rpc(method, params=None):
+            methods.append(method)
+            if method == 'robot.servoSession':
+                return {'active': False}
+            if method == 'robot.health' and len(methods) == 2:
+                return {'healthy': True, 'imu': {'ready': True}}
+            if method == 'robot.health':
+                return {'execution': {'profile': 'hd1910-walk-v2', 'policy_enabled': False,
+                                      'state': 'limp', 'fault': None}}
+            if method == 'robot.stop' and not entered.is_set():
+                entered.set()
+                await release.wait()
+                return {'accepted': True}
+            return {'accepted': True}
+        client.call = rpc
+        async def begin_session():
+            return await client.call('robot.driverSession', {'on': True})
+        client._begin_driver_session = AsyncMock(side_effect=begin_session)
+        client._close_driver_session = AsyncMock()
+        enable = asyncio.create_task(client.drive(True))
+        await entered.wait()
+        exit_task = asyncio.create_task(client.drive(False))
+        await asyncio.sleep(0)
+        release.set()
+        with self.assertRaises(RuntimeError):
+            await enable
+        await exit_task
+        self.assertIn('robot.enable', methods)
+        self.assertEqual(methods[-2:], ['robot.health', 'robot.driverSession'])
+        self.assertFalse(client.enabled)
 
     async def test_failure_and_emergency_disarm(self):
         client = RobotdMotion('/test')

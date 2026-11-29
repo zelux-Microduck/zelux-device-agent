@@ -24,6 +24,7 @@ from pathlib import Path
 
 from ..errors import ZeluxError, denied, hardware, unsupported
 from ..hal.base import JOINT_IDS, JOINT_NAMES
+from ..servo_mapping import mirror_leg_id
 from .base import BaseModule
 
 CENTER = 2048
@@ -66,13 +67,14 @@ POSES: dict[str, dict[int, float]] = {
 POSE_SPEED = 900
 
 
-def pose_ticks(name: str, directions: dict[int, int] | None = None) -> list[int]:
+def pose_ticks(name: str, directions: dict[int, int] | None = None,
+               leg_ids_mirrored: bool = False) -> list[int]:
     """姿势名 → 15 个刻度值。超出 0–4095 的直接夹住（姿势表是理论值，真机有限位）。"""
     rad = POSES.get(name)
     if rad is None:
         raise unsupported(f"没有「{name}」这个姿势，只有 {'/'.join(POSES)}")
     directions = directions or {sid: 1 for sid in JOINT_IDS}
-    return [max(0, min(4095, int(round(CENTER + directions[sid] * rad.get(sid, 0.0) * TICKS_PER_RAD)))) for sid in JOINT_IDS]
+    return [max(0, min(4095, int(round(CENTER + directions[sid] * rad.get(mirror_leg_id(sid, leg_ids_mirrored), 0.0) * TICKS_PER_RAD)))) for sid in JOINT_IDS]
 
 
 def _load_json(path: Path, default: dict) -> dict:
@@ -134,6 +136,10 @@ class Module(BaseModule):
 
     def state(self) -> dict:
         snap = dict(self.hal.snapshot_servos() or {})
+        robot = getattr(getattr(self.ctx, "hub", None), "modules", {}).get("robot")
+        robot_state = robot.state().get("robot", {}).get("state") if robot else None
+        if isinstance(robot_state, dict) and type(robot_state.get("leg_ids_mirrored")) is bool:
+            snap["leg_ids_mirrored"] = robot_state["leg_ids_mirrored"]
         snap.setdefault("online", 0)
         snap.setdefault("items", [])
         snap.setdefault("bus", "shared")
@@ -231,8 +237,8 @@ class Module(BaseModule):
     async def _direction(self, args: dict) -> dict:
         """robotd owns both the persistent direction config and its runtime application."""
         action = args.get("action", "status")
-        if action not in ("status", "save", "restart"):
-            raise denied("软件方向仅支持 status/save/restart")
+        if action not in ("status", "save", "restart", "mirror_legs"):
+            raise denied("软件配置仅支持 status/save/restart/mirror_legs")
         params = {"action": action}
         if action != "status":
             if args.get("confirmed") is not True:
@@ -246,6 +252,14 @@ class Module(BaseModule):
             if type(sid) is not int or sid not in JOINT_IDS or type(direction) is not int or direction not in (-1, 1):
                 raise denied("请选择有效舵机 ID 和软件方向 +1/-1")
             params.update(servo_id=sid, direction=direction)
+        if action == "mirror_legs":
+            if type(args.get("mirrored")) is not bool or type(args.get("expected_mirrored")) is not bool:
+                raise denied("左右腿映射必须带明确的目标和原配置，请刷新")
+            params.update(mirrored=args["mirrored"], expected_mirrored=args["expected_mirrored"])
+        if action == "restart" and "expected_leg_ids_mirrored" in args:
+            if type(args["expected_leg_ids_mirrored"]) is not bool:
+                raise denied("无效的左右腿映射确认")
+            params["expected_leg_ids_mirrored"] = args["expected_leg_ids_mirrored"]
         writer = None
         try:
             reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(self.config.robotd_socket)), 3)
@@ -517,7 +531,8 @@ class Module(BaseModule):
         directions = {int(row["id"]): row.get("model_direction") for row in snapshot.get("items", [])}
         if snapshot.get("source") == "robotd" and any(directions.get(sid) not in (-1, 1) for sid in JOINT_IDS):
             raise unsupported("robotd 尚未提供完整关节方向，请更新配套版本；不能猜测方向执行姿势")
-        ticks = pose_ticks(name, directions if snapshot.get("source") == "robotd" else None)
+        ticks = pose_ticks(name, directions if snapshot.get("source") == "robotd" else None,
+                           snapshot.get("leg_ids_mirrored") is True)
         goals = dict(zip(JOINT_IDS, ticks))
         # 先加力再下目标：反过来会看到"先塌一下再抬起来"
         await self.hal.servo_torque(True)

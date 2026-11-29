@@ -31,10 +31,10 @@ HEARTBEAT_S = 0.45     # 多久没收到 sticks 就自动停车
 SPEED_HZ = 50.0
 
 # ---------- 速度上限：默认值与硬上限（args.limit 只能在中间调，不能突破硬上限） ----------
-LIMIT_VX = 0.45
-LIMIT_WZ = 1.2
-HARD_VX = 0.6
-HARD_WZ = 1.5
+# Match robotd's hd1910-walk-v2 command contract, including saved legacy limits.
+LIMIT_VX = HARD_VX = 0.4
+LIMIT_WZ = HARD_WZ = 1.0
+HARD_VY = 0.3
 
 # ---------- 动作槽位（与 train 模块一致） ----------
 SLOTS = ("walk", "sitstand", "ground_pick", "kick_left", "kick_right", "roulade", "stand")
@@ -117,6 +117,9 @@ class Module(BaseModule):
         self._moving = False
         self._last_sticks = 0.0
         self._armed = False
+        self._drive_state = "off"
+        self._drive_owner: str | None = None
+        self._drive_generation = 0
         self._wake = asyncio.Event()
 
         # 长按计时
@@ -157,6 +160,9 @@ class Module(BaseModule):
             "mode": self._mode,
             "gait": self._gait,
             "armed": self._armed,
+            "drive_state": self._drive_state,
+            "drive_owner": "web" if self._drive_owner else ("device" if self._source == "device" else None),
+            "drive_generation": self._drive_generation if self._drive_owner else None,
             "bindings": dict(self._bindings),
             "axes": {k: round(v, 3) for k, v in self._axes.items()},
             "hat": dict(self._hat),
@@ -206,17 +212,23 @@ class Module(BaseModule):
         if op == "drive":
             return await self._op_drive(args)
         if op == "stop":
-            return await self._op_stop()
+            return await self._op_stop(args)
         if op == "mode":
             return self._op_mode(args)
         if op == "start":
-            return await self._op_drive({"on": True})
+            return await self._op_drive({**args, "on": True})
         if op == "skill":
             return await self._op_skill(args)
         raise denied(f"手柄页没有 {op} 这个操作")
 
     # ---------------- 摇杆 ----------------
     def _op_sticks(self, args: dict) -> dict:
+        if self.config.mode == "radxa" and (
+                type(args.get("lease_generation")) is not int
+                or not self._drive_owner
+                or args.get("_client_session") != self._drive_owner
+                or args.get("lease_generation") != self._drive_generation):
+            return {"accepted": False, "reason": "虚拟手柄控制权已失效，请重新启用驾驶"}
         if self.config.mode == "radxa" and self._armed and self._source == "device":
             return {"accepted": False, "reason": "实体手柄正在驾驶，请显式启用网页驾驶后接管"}
         seq = args.get("seq")
@@ -243,8 +255,9 @@ class Module(BaseModule):
             self._limits["wz"] = self._lim(lim.get("wz"), self._limits["wz"], HARD_WZ)
             self._save()
 
-        lx, ly = self._clamp1(args.get("lx", self._axes["lx"])), self._clamp1(args.get("ly", self._axes["ly"]))
-        rx, ry = self._clamp1(args.get("rx", self._axes["rx"])), self._clamp1(args.get("ry", self._axes["ry"]))
+        # Each packet is a complete input frame, never a patch to old movement.
+        lx, ly = self._clamp1(args.get("lx", 0)), self._clamp1(args.get("ly", 0))
+        rx, ry = self._clamp1(args.get("rx", 0)), self._clamp1(args.get("ry", 0))
         self._axes.update({"lx": lx, "ly": ly, "rx": rx, "ry": ry})
         self._last_sticks = time.monotonic()
         if self.config.mode == "radxa" and not self._armed:
@@ -254,15 +267,16 @@ class Module(BaseModule):
 
         # Linux 摇杆往上推是负值，映射成"往前开是正 vx"
         vx = -self._shape(ly) * self._limits["vx"]
-        vy = -self._shape(lx) * self._limits["vx"]
+        vy = -self._shape(lx) * min(self._limits["vx"], HARD_VY)
         wz = -self._shape(rx) * self._limits["wz"]
         self._set_target(vx, vy, wz)
+        vx, vy, wz = self._target
         return {"accepted": True, "seq": seq,
                 "speed": {"vx": round(vx, 3), "vy": round(vy, 3), "wz": round(wz, 3)}}
 
     def _set_target(self, vx: float, vy: float, wz: float) -> None:
         self._target = (self._cap(vx, self._limits["vx"], HARD_VX),
-                        self._cap(vy, self._limits["vx"], HARD_VX),
+                        self._cap(vy, self._limits["vx"], HARD_VY),
                         self._cap(wz, self._limits["wz"], HARD_WZ))
         self._dirty = True
         self._wake.set()
@@ -271,34 +285,106 @@ class Module(BaseModule):
         on = args.get("on", True)
         if type(on) is not bool:
             raise denied("驾驶开关必须是 true 或 false")
+        owner = args.get("_client_session")
+        generation = args.get("lease_generation")
         if not on:
+            if (self.config.mode == "radxa" and self._drive_owner is None
+                    and self._drive_state == "off" and type(generation) is int
+                    and generation + 1 == self._drive_generation):
+                # Repeating the last completed exit is read-only, never a new stop.
+                return {"armed": False, "drive_state": "off", "already_off": True}
+            if self.config.mode == "radxa" and (
+                    type(generation) is not int or not self._drive_owner
+                    or owner != self._drive_owner or generation != self._drive_generation):
+                raise denied("该页面已不持有驾驶控制权；不会停止或覆盖当前驾驶者")
+            self._drive_generation += 1
+            exiting_generation = self._drive_generation
+            # Retain identity until exit completes: cancellation during the initial stop
+            # must still let WebSocket disconnect cleanup find and retire this owner.
+            self._drive_state = "exiting"
             self._armed = False
             self._set_target(0.0, 0.0, 0.0)
             self._applied = (0.0, 0.0, 0.0)
             await self._send_speed(0.0, 0.0, 0.0)
-            self.log_event("已松开油门，鸭子停住", cat="pad")
-            return {"armed": False, "speed": {"vx": 0.0, "vy": 0.0, "wz": 0.0}}
+            if self._drive_generation != exiting_generation:
+                raise denied("退出驾驶请求已被更新的控制会话取代")
+            if self.config.mode == "radxa":
+                self._drive_state = "exiting"
+                try:
+                    result = await self.hal.drive(False)
+                except Exception as exc:
+                    if self._drive_generation != exiting_generation:
+                        raise denied("退出驾驶请求已被更新的控制会话取代") from exc
+                    self._drive_state = "fault"
+                    self._note = f"退出驾驶未确认：{exc}"
+                    raise denied(self._note) from exc
+            else:
+                result = {"accepted": True}
+            if self._drive_generation != exiting_generation:
+                raise denied("退出驾驶请求已被更新的控制会话取代")
+            self._drive_owner = None
+            self._drive_state = "off"
+            self._note = "已退出驾驶；策略关闭已确认" if self.config.mode == "radxa" else "已停车"
+            self.log_event("已退出驾驶，策略已关闭", cat="pad")
+            return {"armed": False, "drive_state": self._drive_state,
+                    "speed": {"vx": 0.0, "vy": 0.0, "wz": 0.0}, **result}
         if self.config.mode == "radxa":
+            if not isinstance(owner, str) or not owner:
+                raise denied("驾驶控制必须来自一个有效的网页会话")
+            # Revoke old authority and clear its pending target before installing a new generation.
             self.inhibit("正在检查 robotd 驾驶条件")
+            self._drive_generation += 1
+            self._drive_owner = owner
+            enabling_generation = self._drive_generation
+            self._seq = -1
+            self._armed = False
+            self._set_target(0.0, 0.0, 0.0)
+            await self._send_speed(0.0, 0.0, 0.0)
+            if self._drive_generation != enabling_generation or self._drive_owner != owner:
+                raise denied("驾驶请求已被更新的控制会话取代")
+            self._drive_state = "enabling"
             try:
-                await self.hal.drive(True)
+                result = await self.hal.drive(True)
             except Exception as exc:
+                if self._drive_generation != enabling_generation or self._drive_owner != owner:
+                    raise denied("驾驶请求已被更新的控制会话取代") from exc
+                self._drive_state = "fault"
                 self.inhibit(f"无法启用驾驶：{exc}")
                 raise denied(self._note) from exc
+            if self._drive_generation != enabling_generation or self._drive_owner != owner:
+                raise denied("驾驶请求已被更新的控制会话取代")
             self.ctx.hub.estop = {"state": "ready", "why": "已显式重新启用驾驶"}
+            self._drive_state = "ready"
+        else:
+            result = {"accepted": True}
+            self._drive_state = "ready"
         self._armed = True
         self._last_sticks = time.monotonic()
         self._source = "virtual"
         self._note = "已进入驾驶"
         self.log_event("进入驾驶模式：推摇杆走", cat="pad")
-        return {"armed": True, "mode": self._mode}
+        return {"armed": True, "mode": self._mode, "drive_state": self._drive_state,
+                "lease_generation": self._drive_generation if self.config.mode == "radxa" else None,
+                **result}
 
-    async def _op_stop(self) -> dict:
+    async def _op_stop(self, args: dict) -> dict:
         """停车 ≠ 卸力：只是把速度归零，鸭子还站着。急停请按 Start。"""
+        if self.config.mode == "radxa" and (
+                type(args.get("lease_generation")) is not int
+                or not self._drive_owner
+                or args.get("_client_session") != self._drive_owner
+                or args.get("lease_generation") != self._drive_generation):
+            raise denied("该页面已不持有驾驶控制权；不会停止其他驾驶者")
         self._set_target(0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
         await self._send_speed(0.0, 0.0, 0.0)
         return {"stopped": True, "note": "已停车（舵机仍然保持，需要卸力请按 Start）"}
+
+    async def disconnect_session(self, owner: str) -> None:
+        if owner != self._drive_owner:
+            return
+        await self._op_drive({"on": False, "_client_session": owner,
+                              "lease_generation": self._drive_generation})
 
     def _op_mode(self, args: dict) -> dict:
         mode = str(args.get("mode") or "")
@@ -311,7 +397,10 @@ class Module(BaseModule):
 
     def inhibit(self, reason="已停止驾驶，请显式重新启用") -> None:
         """Clear all queued intent before an emergency or failed request."""
+        self._drive_generation += 1
+        self._drive_owner = None
         self._armed = False
+        self._drive_state = "inhibited"
         self._moving = False
         self._applied = (0.0, 0.0, 0.0)
         self._set_target(0.0, 0.0, 0.0)
@@ -510,7 +599,10 @@ class Module(BaseModule):
                 self._applied = (0.0, 0.0, 0.0)
                 self._moving = False          # 必须落回去，否则下一轮又进这个分支，空转饿死事件循环
                 self._armed = False
+                generation = self._drive_generation
                 await self._send_speed(0.0, 0.0, 0.0)
+                if generation != self._drive_generation:
+                    continue
                 self.log_event("摇杆 0.45 秒没心跳了，自动停车", level="warning", cat="pad")
                 self._note = "心跳失联自动停车"
                 self._dirty = False
@@ -527,14 +619,19 @@ class Module(BaseModule):
             await self._send_speed(vx, vy, wz)
 
     async def _send_speed(self, vx: float, vy: float, wz: float) -> None:
+        generation = self._drive_generation
         try:
             await asyncio.wait_for(self.hal.move(vx, vy, wz), timeout=0.2)
         except asyncio.TimeoutError:
+            if generation != self._drive_generation:
+                return
             self.inhibit("速度指令超时，已停止驾驶；请检查 robotd 后重新启用")
             if not any((vx, vy, wz)):
                 self._dirty = False
             self.log_event("速度指令超时（实时层没响应）", level="warning", cat="pad")
         except Exception as exc:
+            if generation != self._drive_generation:
+                return
             self.inhibit(f"速度指令失败，已停止驾驶：{exc}")
             if not any((vx, vy, wz)):
                 self._dirty = False
@@ -785,7 +882,7 @@ class Module(BaseModule):
     async def _on_axis_moved(self) -> None:
         self._last_sticks = time.monotonic()
         vx = -self._shape(self._axes["ly"]) * self._limits["vx"]
-        vy = -self._shape(self._axes["lx"]) * self._limits["vx"]
+        vy = -self._shape(self._axes["lx"]) * min(self._limits["vx"], HARD_VY)
         wz = -self._shape(self._axes["rx"]) * self._limits["wz"]
         self._set_target(vx, vy, wz)
 
@@ -831,6 +928,8 @@ class Module(BaseModule):
             f = float(v)
         except (TypeError, ValueError):
             return 0.0
+        if not math.isfinite(f):
+            return 0.0
         return -1.0 if f < -1.0 else 1.0 if f > 1.0 else f
 
     @staticmethod
@@ -844,7 +943,7 @@ class Module(BaseModule):
             v = abs(float(raw))
         except (TypeError, ValueError):
             return default
-        if v <= 0:
+        if not math.isfinite(v) or v <= 0:
             return default
         return min(v, hard)
 

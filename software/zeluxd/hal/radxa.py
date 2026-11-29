@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from .base import JOINT_IDS, Hal
+from ..servo_mapping import mirror_leg_id
 from ..robotd_motion import RobotdMotion
 try:
     # 正式路径：驱动由独立仓库/包发布，Agent 不随驱动版本一起升级。
@@ -164,6 +165,7 @@ class RadxaHal(Hal):
         self._tasks = [asyncio.create_task(self._poll_power()), asyncio.create_task(self._poll_temp())]
 
     async def stop(self) -> None:
+        await self._robot_motion.close()
         for t in self._tasks:
             t.cancel()
         for part in (self.servo, self.imu, self.tof, self.fan, self.camera):
@@ -307,7 +309,16 @@ class RadxaHal(Hal):
         }.get(name)
         if not rad:
             return
-        goals = {sid: int(2048 + r * 4096 / 6.283185) for sid, r in zip(JOINT_IDS, rad)}
+        snapshot = self.servo.snapshot_servos() or {}
+        if type(snapshot.get("leg_ids_mirrored")) is not bool:
+            raise hardware("缺少 robotd 实际左右腿映射，拒绝猜测姿势，请先读取舵机")
+        directions = {int(row["id"]): row.get("model_direction") for row in snapshot.get("items", [])}
+        model_ids = [20, 21, 22, 23, 24, 30, 31, 32, 33, 34, 10, 11, 12, 13, 14]
+        physical_ids = [mirror_leg_id(sid, snapshot["leg_ids_mirrored"]) for sid in model_ids]
+        if any(directions.get(sid) not in (-1, 1) for sid in physical_ids):
+            raise hardware("缺少逐舵机软件方向，拒绝猜测姿势")
+        goals = {sid: int(2048 + directions[sid] * r * 4096 / 6.283185)
+                 for sid, r in zip(physical_ids, rad)}
         await self.servo.servo_torque(True)
         await self.servo.servo_sync_goal(goals)
         self.log.warning("没有 motiond：姿势 %s 是直接写舵机摆出来的，没有平衡控制", name)

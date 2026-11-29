@@ -4,74 +4,222 @@ import json
 import math
 
 
+DRIVE_CONFIRM_TIMEOUT_S = 1.5
+DRIVE_POLL_INTERVAL_S = 0.05
+
+
 class RobotdMotion:
     def __init__(self, path):
         self.path = str(path)
         self.enabled = False
         self._epoch = 0
         self._control_lock = asyncio.Lock()
+        self._drive_reader = None
+        self._drive_writer = None
+        self._drive_rpc_lock = asyncio.Lock()
+        self._rpc_id = 0
+
+    async def _exchange(self, reader, writer, method, params=None):
+        self._rpc_id += 1
+        request_id = self._rpc_id
+        writer.write((json.dumps({'jsonrpc': '2.0', 'id': request_id, 'method': method,
+                                  'params': params or {}}, allow_nan=False) + '\n').encode())
+        await writer.drain()
+        while True:
+            line = await reader.readline()
+            if not line:
+                raise RuntimeError('robotd disconnected')
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                raise RuntimeError('invalid robotd response')
+            if message.get('id') != request_id:
+                continue
+            if message.get('error'):
+                raise RuntimeError(str(message['error']))
+            result = message.get('result')
+            if not isinstance(result, dict):
+                raise RuntimeError('missing robotd result')
+            if result.get('accepted') is False:
+                raise RuntimeError(result.get('reason') or 'robotd refused request')
+            if method in ('robot.stop', 'robot.enable', 'robot.move', 'robot.relax',
+                          'robot.driverSession') and result.get('accepted') is not True:
+                raise RuntimeError('robotd did not acknowledge control request')
+            return result
 
     async def call(self, method, params=None):
-        async def exchange():
+        epoch = self._epoch
+        async def exchange_temporary():
             reader, writer = await asyncio.open_unix_connection(self.path, limit=65536)
             try:
-                writer.write((json.dumps({'jsonrpc': '2.0', 'id': 1, 'method': method,
-                                          'params': params or {}}, allow_nan=False) + '\n').encode())
-                await writer.drain()
-                while True:
-                    line = await reader.readline()
-                    if not line:
-                        raise RuntimeError('robotd disconnected')
-                    message = json.loads(line)
-                    if not isinstance(message, dict):
-                        raise RuntimeError('invalid robotd response')
-                    if message.get('id') != 1:
-                        continue
-                    if message.get('error'):
-                        raise RuntimeError(str(message['error']))
-                    result = message.get('result')
-                    if not isinstance(result, dict):
-                        raise RuntimeError('missing robotd result')
-                    if result.get('accepted') is False:
-                        raise RuntimeError(result.get('reason') or 'robotd refused request')
-                    if method in ('robot.stop', 'robot.enable', 'robot.move', 'robot.relax') and result.get('accepted') is not True:
-                        raise RuntimeError('robotd did not acknowledge control request')
-                    return result
+                return await self._exchange(reader, writer, method, params)
             finally:
                 writer.close()
                 try:
                     await writer.wait_closed()
                 except OSError:
                     pass
-        return await asyncio.wait_for(exchange(), 1.0)
+        async def exchange_session():
+            async with self._drive_rpc_lock:
+                if method in ('robot.move', 'robot.stop') and epoch != self._epoch:
+                    raise RuntimeError('运动请求已被新的控制操作取代')
+                if self._drive_reader is None or self._drive_writer is None:
+                    raise RuntimeError('robotd driver session disconnected')
+                try:
+                    return await self._exchange(self._drive_reader, self._drive_writer, method, params)
+                except BaseException:
+                    await self._close_driver_session()
+                    raise
+        if self._drive_writer is not None:
+            return await asyncio.wait_for(exchange_session(), 1.0)
+        return await asyncio.wait_for(exchange_temporary(), 1.0)
+
+    async def _begin_driver_session(self):
+        if self._drive_writer is not None:
+            await self.call('robot.driverSession', {'on': True})
+            return
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_unix_connection(self.path, limit=65536), 1.0)
+        self._drive_reader, self._drive_writer = reader, writer
+        try:
+            async with self._drive_rpc_lock:
+                result = await asyncio.wait_for(
+                    self._exchange(reader, writer, 'robot.driverSession', {'on': True}), 1.0)
+            if result.get('accepted') is not True:
+                raise RuntimeError('robotd refused driver session')
+        except BaseException:
+            await self._close_driver_session()
+            raise
+
+    async def _close_driver_session(self):
+        reader, writer = self._drive_reader, self._drive_writer
+        self._drive_reader = self._drive_writer = None
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except (OSError, AttributeError):
+                pass
 
     async def drive(self, on):
+        # Invalidate an in-flight enable before waiting for the serialized RPC path.  This
+        # makes an exit/relax request a barrier: an older enable cannot re-arm after it.
+        self.inhibit()
         epoch = self._epoch
         async with self._control_lock:
+            if epoch != self._epoch:
+                raise RuntimeError('驾驶请求已被更新的控制操作取代')
             return await self._drive(on, epoch)
 
     async def _drive(self, on, epoch):
         self.enabled = False
         if on:
-            session = await self.call('robot.servoSession', {'action': 'status'})
-            if session.get('active') is not False:
-                raise RuntimeError('请先退出舵机调试，不能在维护会话中驾驶')
-            health = await self.call('robot.health')
-            if health.get('healthy') is not True or (health.get('imu') or {}).get('ready') is not True:
-                raise RuntimeError('暂不能驾驶：' + (health.get('reason') or 'IMU 或控制系统未就绪'))
-            # Clear any previous driver's twist before enabling the policy.
-            await self.call('robot.stop')
+            try:
+                session = await self.call('robot.servoSession', {'action': 'status'})
+                if session.get('active') is not False:
+                    raise RuntimeError('请先退出舵机调试，不能在维护会话中驾驶')
+                health = await self.call('robot.health')
+                if health.get('healthy') is not True or (health.get('imu') or {}).get('ready') is not True:
+                    raise RuntimeError('暂不能驾驶：' + (health.get('reason') or 'IMU 或控制系统未就绪'))
+                # Robotd binds this lease to this socket peer; retain one connection through
+                # control, including failures after the lease is granted.
+                await self._begin_driver_session()
+                await self.call('robot.stop')
+                if epoch != self._epoch:
+                    raise RuntimeError('驾驶请求已被急停取消，请重新确认')
+            except BaseException:
+                await self._close_driver_session()
+                raise
         else:
-            return await self.call('robot.stop')
+            current = await self.call('robot.health')
+            execution = current.get('execution')
+            if not isinstance(execution, dict) or execution.get('profile') != 'hd1910-walk-v2':
+                raise RuntimeError(
+                    'Current robotd does not declare the walk-v2 hold-current-pose exit contract; '
+                    'the robot is parked but policy disable was not sent. Use relax or a compatible robotd.'
+                )
+            if self._drive_writer is None:
+                if execution.get('policy_enabled') is False and not execution.get('fault'):
+                    return {'accepted': True, 'execution': execution,
+                            'note': '策略已关闭；未持有驾驶连接，无需再次操作'}
+                raise RuntimeError('网页驾驶控制连接已断开，不能安全执行退出；请重新连接后使用卸力')
+            try:
+                await self.call('robot.stop')
+                if epoch != self._epoch:
+                    raise RuntimeError('退出驾驶请求已被更新的安全操作取代')
+                # Parking keeps policy enabled; exit holds measured pose, never HOME.
+                await self.call('robot.enable', {'on': False})
+                health = await self._wait_execution(False, epoch)
+                self.enabled = False
+                await self.call('robot.driverSession', {'on': False})
+            finally:
+                # Failure/timeout must also retire ownership; Robotd's EOF barrier disables
+                # trial policy, without relying on another successful request on this socket.
+                await self._close_driver_session()
+            return {'accepted': True, 'execution': health['execution'],
+                    'note': '驾驶已退出，策略状态已确认关闭'}
         if epoch != self._epoch:
             raise RuntimeError('驾驶请求已被急停取消，请重新确认')
-        result = await self.call('robot.enable', {'on': bool(on)})
-        if result.get('accepted') is not True:
-            raise RuntimeError('robotd did not confirm enable request')
-        self.enabled = bool(on) and epoch == self._epoch
-        if not self.enabled:
-            raise RuntimeError('驾驶请求已被急停取消')
-        return result
+        try:
+            result = await self.call('robot.enable', {'on': bool(on)})
+            if result.get('accepted') is not True:
+                raise RuntimeError('robotd did not confirm enable request')
+            if epoch != self._epoch:
+                raise RuntimeError('驾驶请求已被急停取消')
+            health = await self._wait_execution(True, epoch)
+            if epoch != self._epoch:
+                raise RuntimeError('驾驶请求已被急停取消')
+        except BaseException:
+            if on:
+                # An accepted enable followed by a failed confirmation must not leave an
+                # unobserved policy running. The control lock prevents a newer enable racing
+                # this cleanup; Robotd also disables trial policy on owner EOF.
+                if self._drive_writer is not None:
+                    try:
+                        await self.call('robot.stop')
+                        await self.call('robot.enable', {'on': False})
+                    except (Exception, asyncio.CancelledError):
+                        pass
+                await self._close_driver_session()
+            raise
+        self.enabled = True
+        return {**result, 'execution': health['execution'],
+                'note': 'robotd 已确认策略启用'}
+
+    async def _wait_execution(self, expected, epoch):
+        last = None
+        async def poll():
+            nonlocal last
+            while True:
+                if epoch != self._epoch:
+                    raise RuntimeError('驾驶请求已被急停取消')
+                last = await self.call('robot.health')
+                execution = last.get('execution')
+                if not isinstance(execution, dict):
+                    raise RuntimeError('robotd 健康响应缺少策略执行状态，不能确认驾驶状态')
+                if execution.get('fault'):
+                    raise RuntimeError('robotd 策略执行故障：' + str(execution['fault']))
+                if execution.get('policy_enabled') is expected:
+                    if expected:
+                        loop = last.get('control_loop') or {}
+                        age = loop.get('last_tick_age_ms')
+                        if (last.get('healthy') is not True
+                                or (last.get('imu') or {}).get('ready') is not True
+                                or type(age) not in (int, float)
+                                or not math.isfinite(age) or not 0 <= age <= 100
+                                or execution.get('state') != 'policy'
+                                or (execution.get('driver') or {}).get('armed') is not True):
+                            raise RuntimeError('策略已启用但新鲜执行反馈未确认就绪，禁止驾驶')
+                    return last
+                await asyncio.sleep(DRIVE_POLL_INTERVAL_S)
+
+        try:
+            return await asyncio.wait_for(poll(), DRIVE_CONFIRM_TIMEOUT_S)
+        except asyncio.TimeoutError as exc:
+            state = (last or {}).get('execution')
+            actual = state.get('policy_enabled') if isinstance(state, dict) else 'unknown'
+            raise RuntimeError(
+                f'等待 robotd 确认策略{"启用" if expected else "关闭"}超时（当前={actual}）'
+            ) from exc
 
     async def move(self, vx, vy, wz):
         if not all(type(v) in (int, float) and math.isfinite(v) for v in (vx, vy, wz)):
@@ -81,19 +229,34 @@ class RobotdMotion:
             return
         if not self.enabled:
             raise RuntimeError('请先点击“启用驾驶”；摇杆不会自动启动机器人')
+        epoch = self._epoch
         try:
             await self.call('robot.move', {'vx': vx, 'vy': vy, 'vyaw': wz})
         except BaseException:
-            self.enabled = False
+            if epoch == self._epoch:
+                self.enabled = False
             raise
 
     async def relax(self):
         self.inhibit()
         async with self._control_lock:
-            result = await self.call('robot.relax')
+            try:
+                result = await self.call('robot.relax')
+            finally:
+                await self._close_driver_session()
         if result.get('accepted') is not True:
             raise RuntimeError('robotd did not confirm relax request')
         return result
+
+    async def relax_barrier(self):
+        """Retire the driver's socket first; Robotd applies its OFF as a safety override."""
+        await self.close()
+
+    async def close(self):
+        """Retire driving on shutdown without issuing an unsolicited torque transition."""
+        self.inhibit()
+        async with self._control_lock:
+            await self._close_driver_session()
 
     def inhibit(self):
         self._epoch += 1

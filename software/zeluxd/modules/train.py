@@ -30,6 +30,7 @@ from pathlib import Path
 
 from ..errors import ZeluxError, busy, denied, hardware
 from ..hal.base import JOINT_IDS, JOINT_NAMES
+from ..servo_mapping import mirror_leg_id
 from .base import BaseModule
 
 CENTER = 2048
@@ -320,6 +321,8 @@ class Module(BaseModule):
             "path": path,
             "imu": bool(args.get("imu", True)),
             "bus": snap.get("bus"),
+            "leg_ids_mirrored": snap.get("leg_ids_mirrored") is True,
+            "joint_ids": [mirror_leg_id(sid, snap.get("leg_ids_mirrored") is True) for sid in JOINT_IDS],
             "backend": (self.hal.info() or {}).get("backend"),
         }
         self._rec_task = asyncio.create_task(self._record_loop())
@@ -349,10 +352,13 @@ class Module(BaseModule):
                 nxt += period
                 elapsed = time.monotonic() - t0
 
-                items = {int(it.get("id", -1)): it
-                         for it in (self.hal.snapshot_servos().get("items") or [])}
+                snapshot = self.hal.snapshot_servos()
+                if (snapshot.get("items") and (snapshot.get("leg_ids_mirrored") is True)
+                        != rec.get("leg_ids_mirrored", False)):
+                    raise RuntimeError("左右腿映射在录制期间改变，已停止录制，禁止混合关节顺序")
+                items = {int(it.get("id", -1)): it for it in (snapshot.get("items") or [])}
                 q: list[float] = []
-                for i, sid in enumerate(JOINT_IDS):
+                for i, sid in enumerate(rec.get("joint_ids", JOINT_IDS)):
                     it = items.get(sid)
                     if it is None or it.get("pos") is None:
                         rec["missing"] += 1
@@ -415,7 +421,8 @@ class Module(BaseModule):
             "frames": rec["frames"],
             "hz": rec["hz"],
             "joint_order": list(JOINT_NAMES),
-            "joint_ids": list(JOINT_IDS),
+            "joint_ids": list(rec.get("joint_ids", JOINT_IDS)),
+            "leg_ids_mirrored": rec.get("leg_ids_mirrored", False),
             "source": {"kind": "servos", "api": "hal.snapshot_servos",
                        "backend": rec["backend"], "bus": rec["bus"]},
             "imu": rec["imu"],

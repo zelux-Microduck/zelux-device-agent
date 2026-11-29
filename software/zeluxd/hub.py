@@ -14,6 +14,7 @@ import logging
 import os
 import pkgutil
 import platform
+import secrets
 import socket
 import time
 import types
@@ -63,6 +64,8 @@ class Client:
     def __init__(self, ws, peer: str) -> None:
         self.ws = ws
         self.peer = peer
+        # IP addresses are not unique across tabs; every socket gets an unguessable control id.
+        self.session_id = secrets.token_urlsafe(18)
         self.visible = True
         self.route = "/"
         self.focus: str | None = None
@@ -251,12 +254,24 @@ class Hub:
                 log.info("急停已复位：舵机重新使能")
         return result
 
+    async def disconnect_client(self, session_id: str) -> None:
+        pad = self.modules.get("pad")
+        revoke = getattr(pad, "disconnect_session", None)
+        if callable(revoke):
+            lock = self.locks.setdefault("pad", asyncio.Lock())
+            async with lock:
+                await revoke(session_id)
+
     async def relax(self) -> dict:
         pad = self.modules.get("pad")
         if callable(getattr(pad, "inhibit", None)):
             pad.inhibit("已请求急停，请勿自动恢复驾驶")
         self.estop = {"state": "pending", "why": "正在卸力"}
         try:
+            motion = getattr(self.hal, "_robot_motion", None)
+            barrier = getattr(motion, "relax_barrier", None)
+            if callable(barrier):
+                await asyncio.wait_for(barrier(), timeout=1.0)
             res = await asyncio.wait_for(self.hal.relax(), timeout=3.0)
         except Exception as exc:
             self.estop = {"state": "unavailable", "why": f"总线没响应：{exc}"}

@@ -35,6 +35,20 @@ class RobotTelemetryTests(unittest.IsolatedAsyncioTestCase):
         module._accept(frame)
         self.assertIsNone(module.state()["robot"]["state"])
 
+    def test_motion_diagnostics_are_forwarded_only_while_sample_is_fresh(self):
+        module = self.make()
+        message = self.message()
+        message['params']['move'] = {'requested': [.2, 0, 0], 'applied': [.05, 0, 0],
+                                     'limited_by': ['trial']}
+        message['params']['policy'] = 'walk'
+        message['params']['loop'] = {'achieved_hz': 50}
+        with patch('zeluxd.modules.robot.time.monotonic', return_value=10):
+            module._accept(message)
+            self.assertEqual(module.state()['robot']['state']['move'], message['params']['move'])
+            self.assertEqual(module.state()['robot']['state']['loop'], message['params']['loop'])
+        with patch('zeluxd.modules.robot.time.monotonic', return_value=10.3):
+            self.assertIsNone(module.state()['robot']['state'])
+
     async def test_subscription_uses_ipc_only_and_closes_on_cancel(self):
         module = self.make()
         reader = asyncio.StreamReader()

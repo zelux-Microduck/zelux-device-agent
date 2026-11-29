@@ -42,6 +42,18 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             return copy.deepcopy(self.catalog)
         return copy.deepcopy(self.status)
 
+    async def test_execution_is_forwarded_and_dropped_when_stale(self):
+        execution = {"profile": "hd1910-walk-v2", "state": "fault",
+                     "policy_enabled": False, "fault": "feedback unavailable"}
+        self.status["health"]["execution"] = execution
+        view = await self.bridge.refresh()
+        self.assertEqual(view["execution"], execution)
+        self.assertTrue(view["ready"])  # Sensor ready and policy fault are distinct facts.
+        self.bridge._updated = time.monotonic() - 11
+        self.assertIsNone(self.bridge.view()["execution"])
+        self.failure = True
+        self.assertIsNone((await self.bridge.refresh())["execution"])
+
     async def test_save_is_pending_and_does_not_restart(self):
         await self.bridge.refresh()
         result = await self.bridge.select("qingmu-a1", "old")

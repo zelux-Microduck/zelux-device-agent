@@ -232,12 +232,17 @@ async def ws_endpoint(ws: WebSocket):
         hub.log_line(f"页面断开（{client.peer}，还剩 {len(hub.clients)} 个）", cat="zeluxd")
         for t in tasks:
             t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await hub.disconnect_client(client.session_id)
 
 
 async def _run_cmd(client, msg: dict) -> None:
     cid = msg.get("id")
     name = str(msg.get("name", ""))
     args = msg.get("args") or {}
+    if name.startswith("pad.") and isinstance(args, dict):
+        args = {**args, "_client_session": client.session_id}
     try:
         data = await asyncio.wait_for(hub.dispatch(name, args), timeout=float(msg.get("timeout", 30)))
         payload = {"t": "result", "id": cid, "ok": True, "data": data}
