@@ -89,6 +89,10 @@ class Hal(abc.ABC):
     async def move(self, vx: float, vy: float, wz: float) -> None:
         """速度意图，m/s 与 rad/s。没有实时层时直接返回。"""
 
+    async def robot_init(self) -> dict:
+        """Request controller-owned initialization; no direct servo fallback."""
+        raise hardware("robot.init is unavailable on this HAL")
+
     async def pose(self, name: str) -> None:
         """姿势意图：zero/stand/sit/fold。"""
 

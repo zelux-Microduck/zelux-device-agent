@@ -297,6 +297,9 @@ class RadxaHal(Hal):
     async def drive(self, on: bool) -> dict:
         return await self._robot_motion.drive(on)
 
+    async def robot_init(self) -> dict:
+        return await self._robot_motion.init()
+
     async def pose(self, name: str) -> None:
         if await self._to_motiond({"t": "pose", "name": name}):
             return

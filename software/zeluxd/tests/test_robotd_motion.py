@@ -12,6 +12,160 @@ from zeluxd.hub import Hub
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_control_parking_and_policy_are_independent(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        lease = await pad.cmd('control', {'on': True, '_client_session': 'web'})
+        token = lease['lease_generation']
+        args = {'_client_session': 'web', 'lease_generation': token}
+        self.assertEqual(lease['drive_state'], 'owned')
+        self.assertFalse(pad._armed)
+        pad.hal.drive.assert_not_awaited()
+        self.assertEqual((await pad.cmd('policy', {**args, 'on': True}))['drive_state'], 'ready')
+        pad.hal.drive.assert_awaited_once_with(True)
+        self.assertEqual(pad._drive_generation, token)
+        pad.hal.drive.reset_mock()
+        await pad.cmd('stop', args)
+        self.assertTrue(pad._armed)
+        self.assertEqual(pad._drive_owner, 'web')
+        pad.hal.drive.assert_not_awaited()
+        stopped = await pad.cmd('policy', {**args, 'on': False})
+        pad.hal.drive.assert_awaited_once_with(False)
+        self.assertEqual(stopped['drive_state'], 'owned')
+        self.assertEqual(pad._drive_owner, 'web')
+        self.assertEqual(pad._drive_generation, token)
+        self.assertFalse(pad._armed)
+        await pad.cmd('policy', {**args, 'on': True})
+        pad.hal.drive.reset_mock()
+        released = await pad.cmd('control', {**args, 'on': False})
+        self.assertFalse(released['policy_changed'])
+        self.assertIsNone(pad._drive_owner)
+        pad.hal.drive.assert_not_awaited()
+
+    async def test_old_control_release_is_read_only_after_takeover(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        old = await pad.cmd('control', {'on': True, '_client_session': 'old'})
+        with self.assertRaises(Exception):
+            await pad.cmd('control', {'on': True, '_client_session': 'new'})
+        await pad.cmd('control', {'on': True, '_client_session': 'new', 'force': True})
+        pad._send_speed.reset_mock()
+        args = {'on': False, '_client_session': 'old', 'lease_generation': old['lease_generation']}
+        result = await pad.cmd('control', args)
+        self.assertFalse(result['released'])
+        with self.assertRaises(Exception):
+            await pad.cmd('policy', args)
+        pad._send_speed.assert_not_awaited()
+        pad.hal.drive.assert_not_awaited()
+        self.assertEqual(pad._drive_owner, 'new')
+
+    async def test_policy_enable_failure_keeps_control_for_retry(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(side_effect=RuntimeError('not homed')))
+        lease = await pad.cmd('control', {'on': True, '_client_session': 'web'})
+        args = {'on': True, '_client_session': 'web', 'lease_generation': lease['lease_generation']}
+        with self.assertRaises(Exception):
+            await pad.cmd('policy', args)
+        self.assertEqual(pad._drive_owner, 'web')
+        self.assertEqual(pad._drive_generation, lease['lease_generation'])
+        self.assertFalse(pad._armed)
+        pad.hal.drive.side_effect = None
+        pad.hal.drive.return_value = {'accepted': True}
+        self.assertEqual((await pad.cmd('policy', args))['drive_state'], 'ready')
+
+    async def test_speed_failures_preserve_page_lease_and_allow_exit(self):
+        for failure in (asyncio.TimeoutError(), RuntimeError('disconnected')):
+            pad = self.session_pad()
+            pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+            lease = await pad._op_drive({'on': True, '_client_session': 'web'})
+            generation = lease['lease_generation']
+            pad.hal.move = AsyncMock(side_effect=failure)
+            pad._target = (.3, 0., 0.)
+            await Pad._send_speed(pad, .3, 0., 0.)
+            self.assertEqual(pad._drive_generation, generation)
+            self.assertEqual(pad._drive_owner, 'web')
+            self.assertTrue(pad._armed)
+            self.assertEqual(pad._target, (0., 0., 0.))
+            self.assertFalse(pad._dirty)
+            args = {'on': False, '_client_session': 'web',
+                    'lease_generation': generation}
+            self.assertEqual((await pad._op_drive(args))['drive_state'], 'off')
+
+    async def test_timed_out_velocity_keeps_socket_and_skips_late_reply(self):
+        client = RobotdMotion('/test')
+        reader = asyncio.StreamReader()
+        writer = SimpleNamespace(write=lambda data: None, drain=AsyncMock(),
+                                 close=lambda: None, wait_closed=AsyncMock())
+        client._drive_reader, client._drive_writer = reader, writer
+        client.enabled = True
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(client.move(.1, 0, 0), .01)
+        self.assertIs(client._drive_writer, writer)
+        self.assertTrue(client.enabled)
+        reader.feed_data(b'{"id":1,"result":{"accepted":true}}\n')
+        reader.feed_data(b'{"id":2,"result":{"accepted":true}}\n')
+        await client.move(.2, 0, 0)
+        self.assertEqual(client._rpc_id, 2)
+        await client._close_driver_session()
+        self.assertFalse(client.enabled)
+
+    async def test_driver_eof_disarms_without_reconnecting(self):
+        client = RobotdMotion('/test')
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        client._drive_reader = reader
+        client._drive_writer = SimpleNamespace(write=lambda data: None, drain=AsyncMock(),
+                                              close=lambda: None, wait_closed=AsyncMock())
+        client.enabled = True
+        with patch('asyncio.open_unix_connection', create=True) as connect:
+            with self.assertRaisesRegex(RuntimeError, 'disconnected'):
+                await client.move(.1, 0, 0)
+            self.assertFalse(client.enabled)
+            with self.assertRaises(RuntimeError):
+                await client.move(.1, 0, 0)
+            connect.assert_not_called()
+
+    async def test_revoked_owner_can_confirm_exit_but_cannot_move(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        lease = await pad._op_drive({'on': True, '_client_session': 'web'})
+        generation = lease['lease_generation']
+        pad.inhibit('velocity timeout')
+        pad.inhibit('repeated safety notification')
+        self.assertFalse(pad._op_sticks({'_client_session': 'web',
+            'lease_generation': generation, 'seq': 1, 'ly': -1})['accepted'])
+        with self.assertRaises(Exception):
+            await pad._op_drive({'on': False, '_client_session': 'other',
+                                 'lease_generation': generation})
+        result = await pad._op_drive({'on': False, '_client_session': 'web',
+                                      'lease_generation': generation})
+        self.assertEqual(result['drive_state'], 'off')
+        pad.hal.drive.assert_awaited_with(False)
+
+    async def test_retired_exit_cannot_stop_new_driver(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        old = await pad._op_drive({'on': True, '_client_session': 'web'})
+        pad.inhibit('velocity timeout')
+        await pad._op_drive({'on': True, '_client_session': 'web'})
+        pad.hal.drive.reset_mock()
+        with self.assertRaises(Exception):
+            await pad._op_drive({'on': False, '_client_session': 'web',
+                                 'lease_generation': old['lease_generation']})
+        pad.hal.drive.assert_not_awaited()
+
+    async def test_failed_exit_can_retry_original_token(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        lease = await pad._op_drive({'on': True, '_client_session': 'web'})
+        args = {'on': False, '_client_session': 'web',
+                'lease_generation': lease['lease_generation']}
+        pad.hal.drive.side_effect = RuntimeError('confirmation timeout')
+        with self.assertRaises(Exception):
+            await pad._op_drive(args)
+        pad.hal.drive.side_effect = None
+        self.assertEqual((await pad._op_drive(args))['drive_state'], 'off')
+
     async def test_hal_shutdown_closes_driver_without_requesting_motion(self):
         hal = object.__new__(RadxaHal)
         hal._robot_motion = SimpleNamespace(close=AsyncMock())
@@ -40,7 +194,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await exiting
         await pad.disconnect_session('web')
-        pad.hal.drive.assert_awaited_once_with(False)
+        pad.hal.drive.assert_not_awaited()
         self.assertIsNone(pad._drive_owner)
 
     async def test_repeated_completed_exit_is_read_only(self):
@@ -51,6 +205,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         client.call.assert_awaited_once_with('robot.health')
         pad = self.session_pad()
         pad._drive_generation, pad._drive_state = 9, 'off'
+        pad._last_policy_exit_lease = ('old', 8)
         self.assertTrue((await pad._op_drive({'on': False, 'lease_generation': 8,
                                             '_client_session': 'old'}))['already_off'])
         pad._send_speed.assert_not_awaited()
@@ -270,7 +425,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         await pad.disconnect_session('tab-a')
 
         pad._send_speed.assert_awaited_once_with(0.0, 0.0, 0.0)
-        pad.hal.drive.assert_awaited_once_with(False)
+        pad.hal.drive.assert_not_awaited()
         self.assertIsNone(pad._drive_owner)
         self.assertFalse(pad._armed)
 
@@ -324,7 +479,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(pad._speed_loop(), 1)
         self.assertEqual(calls, [(.1, 0, 0)] * 3)
 
-    async def test_stale_input_sends_zero_and_disarms(self):
+    async def test_stale_input_parks_without_revoking_policy_or_ownership(self):
         pad = object.__new__(Pad)
         pad._drive_generation = 0
         pad._wake = asyncio.Event()
@@ -341,7 +496,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await asyncio.wait_for(pad._speed_loop(), 1)
         self.assertEqual(calls, [(0, 0, 0)])
-        self.assertFalse(pad._armed)
+        self.assertTrue(pad._armed)
+        self.assertEqual(pad._last_sticks, 0.0)
         self.assertEqual(pad._target, (0, 0, 0))
 
     async def test_emergency_cancels_inflight_preflight(self):
@@ -473,7 +629,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         pad._target = pad._applied = (.3, 0, 0)
         pad.log_event = lambda *a, **k: None
         await pad._send_speed(.3, 0, 0)
-        self.assertFalse(pad._armed)
+        self.assertTrue(pad._armed)
         self.assertEqual(pad._target, (0, 0, 0))
         self.assertIn('missing policy', pad._note)
 
@@ -625,13 +781,13 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(methods[-2:], ['robot.health', 'robot.driverSession'])
         self.assertFalse(client.enabled)
 
-    async def test_failure_and_emergency_disarm(self):
+    async def test_velocity_timeout_preserves_driver_but_emergency_disarms(self):
         client = RobotdMotion('/test')
         client.enabled = True
         client.call = AsyncMock(side_effect=asyncio.TimeoutError())
         with self.assertRaises(asyncio.TimeoutError):
             await client.move(.1, 0, 0)
-        self.assertFalse(client.enabled)
+        self.assertTrue(client.enabled)
         client.enabled = True
         with self.assertRaises(asyncio.TimeoutError):
             await client.relax()

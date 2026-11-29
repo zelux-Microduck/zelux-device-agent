@@ -106,6 +106,7 @@ class Module(BaseModule):
         self._axes = {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0}
         self._hat = {"x": 0, "y": 0}
         self._pressed: set[str] = set()
+        self._virtual_keys: dict[str, str | None] = {}
         self._seq = -1
         self._dropped = 0
         self._watch = True
@@ -120,6 +121,8 @@ class Module(BaseModule):
         self._drive_state = "off"
         self._drive_owner: str | None = None
         self._drive_generation = 0
+        self._retired_drive_lease = None
+        self._last_policy_exit_lease = None
         self._wake = asyncio.Event()
 
         # 长按计时
@@ -161,6 +164,8 @@ class Module(BaseModule):
             "gait": self._gait,
             "armed": self._armed,
             "drive_state": self._drive_state,
+            "control_state": "owned" if self._drive_owner else "unowned",
+            "input_enabled": self._armed,
             "drive_owner": "web" if self._drive_owner else ("device" if self._source == "device" else None),
             "drive_generation": self._drive_generation if self._drive_owner else None,
             "bindings": dict(self._bindings),
@@ -187,10 +192,10 @@ class Module(BaseModule):
         if not self._connected and not virtual:
             return "插上 USB 手柄，或直接打开网页虚拟手柄拖摇杆"
         if not self._armed:
-            return self._note or "先点击启用驾驶；Options 键是急停，不是启动"
+            return self._note or "网页 Start / 站起来初始化，确认站稳后点开始走；急停请点顶栏卸力"
         if not self._moving:
             return "摇杆回中了，鸭子站着不动；0.45 秒没指令会自动停车"
-        return "推摇杆走，松手即停；Start 键急停"
+        return "推摇杆走，松手即停；急停请点顶栏卸力"
 
     # ------------------------------------------------------------------ 命令
     async def cmd(self, op: str, args: dict) -> dict:
@@ -198,6 +203,8 @@ class Module(BaseModule):
             return self._op_sticks(args)          # 纯内存操作，绝不 await
         if op == "key":
             return await self._op_key(args)
+        if op == "init":
+            return await self._op_init()
         if op == "watch":
             self._watch = bool(args.get("on", True))
             return {"watching": self._watch}
@@ -211,6 +218,10 @@ class Module(BaseModule):
             return self._op_bind(args)
         if op == "drive":
             return await self._op_drive(args)
+        if op == "control":
+            return await self._op_drive(args, ownership_only=True)
+        if op == "policy":
+            return await self._op_drive(args, policy_only=True)
         if op == "stop":
             return await self._op_stop(args)
         if op == "mode":
@@ -228,7 +239,7 @@ class Module(BaseModule):
                 or not self._drive_owner
                 or args.get("_client_session") != self._drive_owner
                 or args.get("lease_generation") != self._drive_generation):
-            return {"accepted": False, "reason": "虚拟手柄控制权已失效，请重新启用驾驶"}
+            return {"accepted": False, "reason": "虚拟手柄控制权已失效，请重新点开始走"}
         if self.config.mode == "radxa" and self._armed and self._source == "device":
             return {"accepted": False, "reason": "实体手柄正在驾驶，请显式启用网页驾驶后接管"}
         seq = args.get("seq")
@@ -262,7 +273,7 @@ class Module(BaseModule):
         self._last_sticks = time.monotonic()
         if self.config.mode == "radxa" and not self._armed:
             self._target = (0.0, 0.0, 0.0)
-            return {"accepted": False, "reason": self._note or "请先点击启用驾驶", "seq": seq}
+            return {"accepted": False, "reason": self._note or "请先启动策略", "seq": seq}
         self._armed = True
 
         # Linux 摇杆往上推是负值，映射成"往前开是正 vx"
@@ -281,23 +292,46 @@ class Module(BaseModule):
         self._dirty = True
         self._wake.set()
 
-    async def _op_drive(self, args: dict) -> dict:
+    async def _op_drive(self, args: dict, *, ownership_only=False, policy_only=False) -> dict:
         on = args.get("on", True)
         if type(on) is not bool:
             raise denied("驾驶开关必须是 true 或 false")
         owner = args.get("_client_session")
         generation = args.get("lease_generation")
+        if ownership_only and on:
+            if not isinstance(owner, str) or not owner:
+                raise denied("遥控必须来自有效的网页会话")
+            if self._drive_owner and self._drive_owner != owner and args.get("force") is not True:
+                raise denied("另一个页面正在遥控；请显式确认接管")
+        if policy_only and (
+                type(generation) is not int or not self._drive_owner
+                or owner != self._drive_owner or generation != self._drive_generation):
+            raise denied("当前页面没有策略控制权，请先接管遥控")
         if not on:
+            retired_exit = (type(generation) is int and bool(owner)
+                            and (self._drive_owner is None or (
+                                self._drive_owner == owner and self._drive_state in ("fault", "exiting")))
+                            and getattr(self, "_retired_drive_lease", None) == (owner, generation))
             if (self.config.mode == "radxa" and self._drive_owner is None
                     and self._drive_state == "off" and type(generation) is int
-                    and generation + 1 == self._drive_generation):
+                    and generation + 1 == self._drive_generation
+                    and getattr(self, "_last_policy_exit_lease", None) == (owner, generation)):
                 # Repeating the last completed exit is read-only, never a new stop.
                 return {"armed": False, "drive_state": "off", "already_off": True}
-            if self.config.mode == "radxa" and (
+            if (self.config.mode == "radxa" or ownership_only or policy_only) and not retired_exit and (
                     type(generation) is not int or not self._drive_owner
                     or owner != self._drive_owner or generation != self._drive_generation):
+                if ownership_only:
+                    return {"released": False, "drive_state": "off", "policy_changed": False,
+                            "note": "当前页面已无控制权；未操作其他驾驶者"}
                 raise denied("该页面已不持有驾驶控制权；不会停止或覆盖当前驾驶者")
-            self._drive_generation += 1
+            # Revocation forbids motion, but the same peer may still confirm shutdown.
+            # This authority is discarded as soon as any newer lease is installed.
+            if not policy_only:
+                self._clear_virtual_keys(owner)
+                self._retired_drive_lease = (owner, generation)
+                self._drive_owner = owner
+                self._drive_generation += 1
             exiting_generation = self._drive_generation
             # Retain identity until exit completes: cancellation during the initial stop
             # must still let WebSocket disconnect cleanup find and retire this owner.
@@ -308,7 +342,7 @@ class Module(BaseModule):
             await self._send_speed(0.0, 0.0, 0.0)
             if self._drive_generation != exiting_generation:
                 raise denied("退出驾驶请求已被更新的控制会话取代")
-            if self.config.mode == "radxa":
+            if self.config.mode == "radxa" and not ownership_only:
                 self._drive_state = "exiting"
                 try:
                     result = await self.hal.drive(False)
@@ -322,26 +356,41 @@ class Module(BaseModule):
                 result = {"accepted": True}
             if self._drive_generation != exiting_generation:
                 raise denied("退出驾驶请求已被更新的控制会话取代")
-            self._drive_owner = None
-            self._drive_state = "off"
-            self._note = "已退出驾驶；策略关闭已确认" if self.config.mode == "radxa" else "已停车"
-            self.log_event("已退出驾驶，策略已关闭", cat="pad")
+            if not policy_only:
+                self._drive_owner = None
+            if not ownership_only and not policy_only:
+                self._last_policy_exit_lease = (owner, generation)
+            self._drive_state = "owned" if policy_only else "off"
+            self._note = ("已释放网页控制权并请求停车；未关闭策略" if ownership_only else
+                          "策略关闭已确认；网页控制权保留" if policy_only else
+                          "已退出驾驶；策略关闭已确认")
+            self.log_event(self._note, cat="pad")
             return {"armed": False, "drive_state": self._drive_state,
+                    "policy_changed": not ownership_only,
+                    "lease_generation": self._drive_generation if policy_only else None,
                     "speed": {"vx": 0.0, "vy": 0.0, "wz": 0.0}, **result}
         if self.config.mode == "radxa":
             if not isinstance(owner, str) or not owner:
                 raise denied("驾驶控制必须来自一个有效的网页会话")
             # Revoke old authority and clear its pending target before installing a new generation.
-            self.inhibit("正在检查 robotd 驾驶条件")
-            self._drive_generation += 1
-            self._drive_owner = owner
+            if not policy_only:
+                self.inhibit("正在接管网页遥控")
+                self._drive_generation += 1
+                self._drive_owner = owner
+                self._retired_drive_lease = None
             enabling_generation = self._drive_generation
-            self._seq = -1
+            if not policy_only:
+                self._seq = -1
             self._armed = False
             self._set_target(0.0, 0.0, 0.0)
             await self._send_speed(0.0, 0.0, 0.0)
             if self._drive_generation != enabling_generation or self._drive_owner != owner:
                 raise denied("驾驶请求已被更新的控制会话取代")
+            if ownership_only:
+                self._drive_state = "owned"
+                self._note = "网页控制权已接管；未启用策略"
+                return {"armed": False, "drive_state": "owned", "policy_changed": False,
+                        "lease_generation": self._drive_generation}
             self._drive_state = "enabling"
             try:
                 result = await self.hal.drive(True)
@@ -349,7 +398,11 @@ class Module(BaseModule):
                 if self._drive_generation != enabling_generation or self._drive_owner != owner:
                     raise denied("驾驶请求已被更新的控制会话取代") from exc
                 self._drive_state = "fault"
-                self.inhibit(f"无法启用驾驶：{exc}")
+                if policy_only:
+                    self._drive_state = "owned"
+                    self._note = f"无法启用策略：{exc}"
+                else:
+                    self.inhibit(f"无法启用驾驶：{exc}")
                 raise denied(self._note) from exc
             if self._drive_generation != enabling_generation or self._drive_owner != owner:
                 raise denied("驾驶请求已被更新的控制会话取代")
@@ -358,17 +411,27 @@ class Module(BaseModule):
         else:
             result = {"accepted": True}
             self._drive_state = "ready"
+            if ownership_only:
+                if not isinstance(owner, str) or not owner:
+                    raise denied("遥控必须来自有效的网页会话")
+                self._drive_generation += 1
+                self._drive_owner = owner
+                self._armed = False
+                self._drive_state = "owned"
+                self._set_target(0.0, 0.0, 0.0)
+                return {"armed": False, "drive_state": "owned", "policy_changed": False,
+                        "lease_generation": self._drive_generation}
         self._armed = True
         self._last_sticks = time.monotonic()
         self._source = "virtual"
         self._note = "已进入驾驶"
         self.log_event("进入驾驶模式：推摇杆走", cat="pad")
         return {"armed": True, "mode": self._mode, "drive_state": self._drive_state,
-                "lease_generation": self._drive_generation if self.config.mode == "radxa" else None,
+                "lease_generation": self._drive_generation if self._drive_owner else None,
                 **result}
 
     async def _op_stop(self, args: dict) -> dict:
-        """停车 ≠ 卸力：只是把速度归零，鸭子还站着。急停请按 Start。"""
+        """Zero velocity only; retain page ownership and policy state."""
         if self.config.mode == "radxa" and (
                 type(args.get("lease_generation")) is not int
                 or not self._drive_owner
@@ -378,13 +441,15 @@ class Module(BaseModule):
         self._set_target(0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
         await self._send_speed(0.0, 0.0, 0.0)
-        return {"stopped": True, "note": "已停车（舵机仍然保持，需要卸力请按 Start）"}
+        return {"stop_requested": True, "policy_changed": False,
+                "note": "已请求速度归零；未关闭策略、未释放控制权。急停请点顶栏卸力"}
 
     async def disconnect_session(self, owner: str) -> None:
+        self._clear_virtual_keys(owner)
         if owner != self._drive_owner:
             return
         await self._op_drive({"on": False, "_client_session": owner,
-                              "lease_generation": self._drive_generation})
+                              "lease_generation": self._drive_generation}, ownership_only=True)
 
     def _op_mode(self, args: dict) -> dict:
         mode = str(args.get("mode") or "")
@@ -397,6 +462,11 @@ class Module(BaseModule):
 
     def inhibit(self, reason="已停止驾驶，请显式重新启用") -> None:
         """Clear all queued intent before an emergency or failed request."""
+        self._clear_virtual_keys()
+        if self._drive_owner:
+            # Preserve exit-only authority, never permission to send new velocity.
+            if self._drive_state != "exiting":
+                self._retired_drive_lease = (self._drive_owner, self._drive_generation)
         self._drive_generation += 1
         self._drive_owner = None
         self._armed = False
@@ -420,7 +490,8 @@ class Module(BaseModule):
         if slot and slot not in SLOTS and slot not in SYSTEM_ACTIONS:
             raise denied(f"没有 {slot} 这个槽位，可绑：{'、'.join(SLOTS + SYSTEM_ACTIONS)}")
         if not slot or slot == "none":
-            self._bindings.pop(button, None)
+            # Keep the override: removing it resurrects the default at reload.
+            self._bindings[button] = "none"
         else:
             self._bindings[button] = slot
         self._save()
@@ -472,31 +543,75 @@ class Module(BaseModule):
         return {"forgotten": True}
 
     # ---------------- 按键 ----------------
+    async def _op_init(self) -> dict:
+        """Virtual Start queues robot.init; driving is always explicit."""
+        if self._armed or self._drive_owner:
+            raise denied('请先停下并释放网页控制权，再初始化站姿')
+        try:
+            result = await self.hal.robot_init()
+        except Exception as exc:
+            raise hardware(f'robot.init failed: {exc}') from exc
+        if result.get('accepted') is not True:
+            raise denied(result.get('reason') or 'robotd did not accept init request')
+        self._note = '已接受 robot.init 请求；请等待站姿确认，再点开始走'
+        self.log_event('Virtual Start: robot.init accepted; driving not enabled', cat='pad')
+        return {**result, 'init_requested': True, 'drive_enabled': False}
+
     async def _op_key(self, args: dict) -> dict:
         """网页虚拟键盘。down 不传就是"点一下"，传了就按下去/抬起来。"""
         key = str(args.get("key") or "").strip().lower()
         if key not in set(JS_BUTTONS.values()):
             raise denied(f"没有 {key} 这个键")
         down = args.get("down")
+        if down is not None and type(down) is not bool:
+            raise denied("按键 down 必须是 true 或 false")
+        owner = args.get("_client_session")
+        virtual_keys = self._virtual_keys
+        if key in virtual_keys and virtual_keys[key] != owner:
+            raise denied("该按键由另一个网页会话持有")
+        if down is False:
+            if key in virtual_keys:
+                virtual_keys.pop(key, None)
+                await self._release(key)
+            return {"key": key, "down": False}
+        if key in self._pressed and key not in virtual_keys:
+            raise denied("该按键由实体手柄持有")
         self._source = "virtual"
         self._virtual_at = time.monotonic()
-        if down is None:
+        virtual_keys[key] = owner
+        try:
             await self._press(key)
-            await asyncio.sleep(0.06)
+            if down is None:
+                await asyncio.sleep(0.06)
+                virtual_keys.pop(key, None)
+                await self._release(key)
+                return {"key": key, "tapped": True}
+        except BaseException:
+            virtual_keys.pop(key, None)
             await self._release(key)
-            return {"key": key, "tapped": True}
-        if down:
-            await self._press(key)
-        else:
-            await self._release(key)
+            raise
         return {"key": key, "down": bool(down)}
+
+    def _clear_virtual_keys(self, owner=None) -> None:
+        """Retire held virtual keys and long holds when their controller goes away."""
+        keys = getattr(self, "_virtual_keys", {})
+        for key, held_owner in list(keys.items()):
+            if owner is not None and held_owner != owner:
+                continue
+            keys.pop(key, None)
+            self._pressed.discard(key)
+            if self._hold and self._hold.get("key") == key:
+                if self._hold_task:
+                    self._hold_task.cancel()
+                    self._hold_task = None
+                self._hold = None
 
     async def _press(self, key: str) -> None:
         if key in self._pressed:
             return
         self._pressed.add(key)
         action = self._bindings.get(key)
-        if not action:
+        if not action or action == "none":
             return
         if action == "estop":
             await self._estop()
@@ -525,6 +640,13 @@ class Module(BaseModule):
         except asyncio.CancelledError:
             return
         if key not in self._pressed:
+            return
+        if self.config.mode == "radxa":
+            # A local label is not a robotd mode acknowledgement. Do not claim a
+            # switch when the verified walking chain has no confirmed roller path.
+            self._hold = None
+            self._note = "未切换步态：当前网页链路尚未提供经确认的轮滑模式切换"
+            self.log_event(self._note, level="warning", cat="pad")
             return
         self._gait = "wheel" if self._gait == "walk" else "walk"
         self._hold = None
@@ -598,7 +720,7 @@ class Module(BaseModule):
                 self._set_target(0.0, 0.0, 0.0)
                 self._applied = (0.0, 0.0, 0.0)
                 self._moving = False          # 必须落回去，否则下一轮又进这个分支，空转饿死事件循环
-                self._armed = False
+                self._last_sticks = 0.0  # Clear stale-input marker, not ownership or policy authority.
                 generation = self._drive_generation
                 await self._send_speed(0.0, 0.0, 0.0)
                 if generation != self._drive_generation:
@@ -625,17 +747,24 @@ class Module(BaseModule):
         except asyncio.TimeoutError:
             if generation != self._drive_generation:
                 return
-            self.inhibit("速度指令超时，已停止驾驶；请检查 robotd 后重新启用")
-            if not any((vx, vy, wz)):
-                self._dirty = False
+            self._speed_send_failed("速度指令超时；未确认送达，等待新的摇杆输入或退出驾驶")
             self.log_event("速度指令超时（实时层没响应）", level="warning", cat="pad")
         except Exception as exc:
             if generation != self._drive_generation:
                 return
-            self.inhibit(f"速度指令失败，已停止驾驶：{exc}")
-            if not any((vx, vy, wz)):
-                self._dirty = False
+            self._speed_send_failed(f"速度指令失败：{exc}；可退出驾驶，断线或拒绝后需重新启用")
             self.log_event(f"速度指令失败：{exc}", level="error", cat="pad")
+
+    def _speed_send_failed(self, reason: str) -> None:
+        # Transport delivery and page ownership are separate. Drop this intent,
+        # not the lease, so its owner can still exit and confirm policy shutdown.
+        # Do not replay failed movement while waiting for fresh input. Robotd's
+        # deadman remains responsible for clearing any previously delivered speed.
+        self._target = (0.0, 0.0, 0.0)
+        self._applied = (0.0, 0.0, 0.0)
+        self._moving = False
+        self._dirty = False
+        self._note = reason
 
     # ------------------------------------------------------------------ 热插拔
     async def _monitor_loop(self) -> None:
@@ -915,12 +1044,13 @@ class Module(BaseModule):
     # ------------------------------------------------------------------ 小工具
     @staticmethod
     def _shape(v: float) -> float:
-        """死区 0.08 + 指数 1.6：手指放在摇杆上不动时鸭子不能抖。"""
-        a = abs(v)
-        if a <= DEADZONE:
+        """Reduced low-stick sensitivity; keep larger commands softer and predictable."""
+        value = Module._clamp1(v)
+        magnitude = abs(value)
+        if magnitude <= DEADZONE:
             return 0.0
-        x = (a - DEADZONE) / (1.0 - DEADZONE)
-        return math.copysign(min(1.0, x) ** EXPO, v)
+        scaled = (magnitude - DEADZONE) / (1.0 - DEADZONE)
+        return math.copysign(min(1.0, scaled) ** EXPO, value)
 
     @staticmethod
     def _clamp1(v) -> float:

@@ -66,6 +66,13 @@ class RobotdMotion:
                     raise RuntimeError('robotd driver session disconnected')
                 try:
                     return await self._exchange(self._drive_reader, self._drive_writer, method, params)
+                except asyncio.CancelledError:
+                    # A missed velocity acknowledgement is not a disconnected socket.
+                    # The next serialized RPC skips late responses using request IDs.
+                    # Never replay a stale velocity or reacquire a driver lease here.
+                    if method not in ('robot.move', 'robot.stop'):
+                        await self._close_driver_session()
+                    raise
                 except BaseException:
                     await self._close_driver_session()
                     raise
@@ -93,6 +100,7 @@ class RobotdMotion:
     async def _close_driver_session(self):
         reader, writer = self._drive_reader, self._drive_writer
         self._drive_reader = self._drive_writer = None
+        self.enabled = False
         if writer is not None:
             writer.close()
             try:
@@ -109,6 +117,16 @@ class RobotdMotion:
             if epoch != self._epoch:
                 raise RuntimeError('驾驶请求已被更新的控制操作取代')
             return await self._drive(on, epoch)
+
+    async def init(self):
+        """Queue home initialization only; never enable a policy."""
+        async with self._control_lock:
+            if self.enabled:
+                raise RuntimeError('Exit driving before robot.init')
+            result = await self.call('robot.init')
+        if result.get('accepted') is not True:
+            raise RuntimeError(result.get('reason') or 'robotd did not accept init request')
+        return result
 
     async def _drive(self, on, epoch):
         self.enabled = False
@@ -232,6 +250,10 @@ class RobotdMotion:
         epoch = self._epoch
         try:
             await self.call('robot.move', {'vx': vx, 'vy': vy, 'vyaw': wz})
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            # Keep this driver's identity on a single missed acknowledgement.
+            # Fresh input may retry on the same connection; EOF still disarms below.
+            raise
         except BaseException:
             if epoch == self._epoch:
                 self.enabled = False
