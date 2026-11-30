@@ -156,9 +156,8 @@ class RobotdMotion:
                     'the robot is parked but policy disable was not sent. Use relax or a compatible robotd.'
                 )
             if self._drive_writer is None:
-                if execution.get('policy_enabled') is False and not execution.get('fault'):
-                    return {'accepted': True, 'execution': execution,
-                            'note': '策略已关闭；未持有驾驶连接，无需再次操作'}
+                if execution.get('policy_enabled') is False:
+                    return self._policy_stopped_result(execution)
                 raise RuntimeError('网页驾驶控制连接已断开，不能安全执行退出；请重新连接后使用卸力')
             try:
                 await self.call('robot.stop')
@@ -173,8 +172,7 @@ class RobotdMotion:
                 # Failure/timeout must also retire ownership; Robotd's EOF barrier disables
                 # trial policy, without relying on another successful request on this socket.
                 await self._close_driver_session()
-            return {'accepted': True, 'execution': health['execution'],
-                    'note': '驾驶已退出，策略状态已确认关闭'}
+            return self._policy_stopped_result(health['execution'])
         if epoch != self._epoch:
             raise RuntimeError('驾驶请求已被急停取消，请重新确认')
         try:
@@ -203,6 +201,13 @@ class RobotdMotion:
         return {**result, 'execution': health['execution'],
                 'note': 'robotd 已确认策略启用'}
 
+    @staticmethod
+    def _policy_stopped_result(execution):
+        warning = ('策略已关闭；仍存在执行故障：' + str(execution['fault'])
+                   if execution.get('fault') else None)
+        return {'accepted': True, 'execution': execution, 'warning': warning,
+                'note': warning or '策略状态已确认关闭；未卸力，未重新初始化站姿'}
+
     async def _wait_execution(self, expected, epoch):
         last = None
         async def poll():
@@ -214,7 +219,9 @@ class RobotdMotion:
                 execution = last.get('execution')
                 if not isinstance(execution, dict):
                     raise RuntimeError('robotd 健康响应缺少策略执行状态，不能确认驾驶状态')
-                if execution.get('fault'):
+                # Shutdown confirmation is distinct from readiness to start again.
+                # Retain the fault in the response; never erase it to claim healthy.
+                if expected and execution.get('fault'):
                     raise RuntimeError('robotd 策略执行故障：' + str(execution['fault']))
                 if execution.get('policy_enabled') is expected:
                     if expected:

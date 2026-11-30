@@ -19,7 +19,8 @@ ownership release is a read-only success, not permission to stop its successor.
 
 Ownership acquisition does not initialize, enable policy, or enable joystick
 input. The UI provides Stand up (also virtual Start / robot.init), Start walking,
-and Stop (hold standing). There are no separate driving enter/exit buttons. Start
+and Stop walking. Stopping does not re-home or torque off, and cannot guarantee
+physical posture retention when feedback is faulty. There are no separate driving enter/exit buttons. Start
 walking acquires page control when needed, then explicitly enables policy; Stop
 acquires control when needed, then explicitly disables policy. Neither operation
 silently forces takeover from another page. Merely opening the page does not
@@ -43,3 +44,13 @@ The legacy `drive` and `start` commands remain combined compatibility operations
 `drive on` acquires ownership and enables policy; `drive off` closes policy and
 releases ownership. The new Studio lifecycle uses `control`, `stop`, and `policy`
 instead. Deploy Agent and Studio together; no robotd protocol change is required.
+
+## Stop confirmation with an execution fault
+
+Policy-off confirmation accepts an explicit `execution.policy_enabled: false`
+even when an execution fault remains. The response retains `execution.fault`
+and exposes a `warning` shown by Studio and the Agent pad note. This also applies
+when the driver socket has already closed and robotd confirms policy off.
+Policy-on, missing status, or an unreadable response never counts as confirmed off.
+Policy-on confirmation still rejects execution faults and requires fresh, ready
+IMU/control feedback. Stopping does not clear faults or automatically re-enable.

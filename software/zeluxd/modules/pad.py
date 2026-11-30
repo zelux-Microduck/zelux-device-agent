@@ -350,7 +350,7 @@ class Module(BaseModule):
                     if self._drive_generation != exiting_generation:
                         raise denied("退出驾驶请求已被更新的控制会话取代") from exc
                     self._drive_state = "fault"
-                    self._note = f"退出驾驶未确认：{exc}"
+                    self._note = f"停止策略未确认：{exc}"
                     raise denied(self._note) from exc
             else:
                 result = {"accepted": True}
@@ -364,6 +364,8 @@ class Module(BaseModule):
             self._note = ("已释放网页控制权并请求停车；未关闭策略" if ownership_only else
                           "策略关闭已确认；网页控制权保留" if policy_only else
                           "已退出驾驶；策略关闭已确认")
+            if result.get("warning"):
+                self._note = str(result["warning"])
             self.log_event(self._note, cat="pad")
             return {"armed": False, "drive_state": self._drive_state,
                     "policy_changed": not ownership_only,

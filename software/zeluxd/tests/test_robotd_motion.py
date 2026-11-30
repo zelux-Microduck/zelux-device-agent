@@ -12,6 +12,66 @@ from zeluxd.hub import Hub
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_confirms_disabled_policy_and_preserves_fault_warning(self):
+        fault = 'feedback unavailable or IMU not ready'
+        execution = {'profile': 'hd1910-walk-v2', 'policy_enabled': False,
+                     'state': 'fault', 'fault': fault}
+        for connected in (False, True):
+            client = RobotdMotion('/test')
+            if connected:
+                client._drive_writer = object()
+                client._close_driver_session = AsyncMock()
+            async def rpc(method, params=None):
+                return {'execution': execution, 'healthy': False, 'imu': {'ready': False}} if method == 'robot.health' else {'accepted': True}
+            client.call = AsyncMock(side_effect=rpc)
+            result = await client.drive(False)
+            self.assertTrue(result['accepted'])
+            self.assertFalse(result['execution']['policy_enabled'])
+            self.assertEqual(result['execution']['fault'], fault)
+            self.assertIn(fault, result['warning'])
+            self.assertFalse(client.enabled)
+            methods = [c.args[0] for c in client.call.await_args_list]
+            self.assertNotIn('robot.init', methods)
+            if connected:
+                self.assertIn('robot.enable', methods)
+                client._close_driver_session.assert_awaited_once()
+            else:
+                self.assertEqual(methods, ['robot.health'])
+
+    async def test_stop_fault_does_not_hide_still_enabled_or_missing_status(self):
+        for enabled in (True, None):
+            client = RobotdMotion('/test')
+            client.call = AsyncMock(return_value={'execution': {
+                'policy_enabled': enabled, 'fault': 'feedback unavailable'}})
+            with patch('zeluxd.robotd_motion.DRIVE_CONFIRM_TIMEOUT_S', .01):
+                with self.assertRaisesRegex(RuntimeError, '超时'):
+                    await client._wait_execution(False, client._epoch)
+        client.call = AsyncMock(return_value={})
+        with self.assertRaisesRegex(RuntimeError, '缺少'):
+            await client._wait_execution(False, client._epoch)
+
+    async def test_start_still_rejects_execution_fault(self):
+        client = RobotdMotion('/test')
+        client.call = AsyncMock(return_value={'execution': {
+            'policy_enabled': True, 'fault': 'feedback unavailable or IMU not ready'}})
+        with self.assertRaisesRegex(RuntimeError, '策略执行故障'):
+            await client._wait_execution(True, client._epoch)
+
+    async def test_pad_stop_retains_warning_and_reports_stop_failure_precisely(self):
+        pad = self.session_pad()
+        pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
+        lease = await pad.cmd('control', {'on': True, '_client_session': 'web'})
+        args = {'on': False, '_client_session': 'web', 'lease_generation': lease['lease_generation']}
+        pad.hal.drive.side_effect = RuntimeError('unconfirmed')
+        with self.assertRaisesRegex(Exception, '停止策略未确认'):
+            await pad.cmd('policy', args)
+        pad.hal.drive.side_effect = None
+        pad.hal.drive.return_value = {'accepted': True, 'warning': '策略已关闭；仍存在反馈故障'}
+        result = await pad.cmd('policy', args)
+        self.assertEqual(pad._note, result['warning'])
+        self.assertEqual(pad._drive_state, 'owned')
+        self.assertFalse(pad._armed)
+
     async def test_control_parking_and_policy_are_independent(self):
         pad = self.session_pad()
         pad.hal = SimpleNamespace(drive=AsyncMock(return_value={'accepted': True}))
