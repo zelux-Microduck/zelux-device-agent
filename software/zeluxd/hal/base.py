@@ -96,6 +96,10 @@ class Hal(abc.ABC):
     async def pose(self, name: str) -> None:
         """姿势意图：zero/stand/sit/fold。"""
 
+    async def robot_skill(self, name: str) -> dict:
+        """Request a loaded controller-owned skill; never write servos here."""
+        raise hardware("robot skills are unavailable on this HAL")
+
     async def relax(self) -> dict:
         """急停：全部卸力。必须尽量幂等、尽量快。"""
         await self.servo_torque(False)

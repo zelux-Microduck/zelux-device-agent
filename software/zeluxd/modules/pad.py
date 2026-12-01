@@ -138,6 +138,7 @@ class Module(BaseModule):
         self.log.info("手柄模块就绪（绑定 %d 键，虚拟手柄随时可用）", len(self._bindings))
 
     async def stop(self) -> None:
+        self._cancel_skill_holds()
         if self._hold_task:
             self._hold_task.cancel()
             self._hold_task = None
@@ -333,6 +334,7 @@ class Module(BaseModule):
                 self._drive_owner = owner
                 self._drive_generation += 1
             exiting_generation = self._drive_generation
+            self._cancel_skill_holds()
             # Retain identity until exit completes: cancellation during the initial stop
             # must still let WebSocket disconnect cleanup find and retire this owner.
             self._drive_state = "exiting"
@@ -464,6 +466,7 @@ class Module(BaseModule):
 
     def inhibit(self, reason="已停止驾驶，请显式重新启用") -> None:
         """Clear all queued intent before an emergency or failed request."""
+        self._cancel_skill_holds()
         self._clear_virtual_keys()
         if self._drive_owner:
             # Preserve exit-only authority, never permission to send new velocity.
@@ -480,7 +483,15 @@ class Module(BaseModule):
 
     async def _op_skill(self, args: dict) -> dict:
         name = str(args.get("name") or "").strip()
+        self._check_skill_owner(args)
         return await self._request_slot(name, "pad.skill")
+
+    def _check_skill_owner(self, args: dict) -> None:
+        if self.config.mode == "radxa" and (
+                not self._drive_owner or args.get("_client_session") != self._drive_owner
+                or type(args.get("lease_generation")) is not int
+                or args.get("lease_generation") != self._drive_generation):
+            raise denied("动作需要当前网页控制权；请先点开始走")
 
     # ---------------- 绑定 ----------------
     def _op_bind(self, args: dict) -> dict:
@@ -491,6 +502,8 @@ class Module(BaseModule):
             raise denied(f"没有 {button} 这个键，可绑：{'、'.join(sorted(known))}")
         if slot and slot not in SLOTS and slot not in SYSTEM_ACTIONS:
             raise denied(f"没有 {slot} 这个槽位，可绑：{'、'.join(SLOTS + SYSTEM_ACTIONS)}")
+        if self.config.mode == "radxa" and slot in ("walk", "stand"):
+            raise denied("行走使用开始走按钮，站姿初始化使用 Start；不能绑定训练用 stand 模型")
         if not slot or slot == "none":
             # Keep the override: removing it resurrects the default at reload.
             self._bindings[button] = "none"
@@ -576,6 +589,8 @@ class Module(BaseModule):
                 virtual_keys.pop(key, None)
                 await self._release(key)
             return {"key": key, "down": False}
+        if self._bindings.get(key) in SLOTS + ("sit_toggle",):
+            self._check_skill_owner(args)
         if key in self._pressed and key not in virtual_keys:
             raise denied("该按键由实体手柄持有")
         self._source = "virtual"
@@ -602,6 +617,9 @@ class Module(BaseModule):
                 continue
             keys.pop(key, None)
             self._pressed.discard(key)
+            task = getattr(self, "_skill_holds", {}).pop(key, None)
+            if task:
+                task.cancel()
             if self._hold and self._hold.get("key") == key:
                 if self._hold_task:
                     self._hold_task.cancel()
@@ -626,9 +644,53 @@ class Module(BaseModule):
             await self._sit_toggle()
         else:
             await self._request_slot(action, f"pad.key.{key}")
+            if action == "roulade" and self.config.mode == "radxa":
+                self._start_skill_hold(key)
+
+    def _start_skill_hold(self, key: str) -> None:
+        """Refresh a chaining action only while its original live key is held."""
+        holds = getattr(self, "_skill_holds", None)
+        if holds is None:
+            self._skill_holds = holds = {}
+        generation = self._drive_generation
+
+        async def refresh():
+            try:
+                while True:
+                    await asyncio.sleep(0.1)
+                    if (not self._armed or self._drive_state != "ready"
+                            or generation != self._drive_generation or key not in self._pressed
+                            or self._bindings.get(key) != "roulade"):
+                        return
+                    if key in self._virtual_keys and (
+                            self._virtual_keys[key] != self._drive_owner
+                            or time.monotonic() - self._virtual_at > HEARTBEAT_S):
+                        return
+                    if key not in self._virtual_keys and self._device is None:
+                        return
+                    await self._request_slot("roulade", "pad.hold")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._note = f"连续动作已停止续发：{exc}"
+                self.log_event(self._note, level="warning", cat="pad")
+            finally:
+                if holds.get(key) is asyncio.current_task():
+                    holds.pop(key, None)
+
+        holds[key] = asyncio.create_task(refresh())
+
+    def _cancel_skill_holds(self) -> None:
+        holds = getattr(self, "_skill_holds", {})
+        for task in list(holds.values()):
+            task.cancel()
+        holds.clear()
 
     async def _release(self, key: str) -> None:
         self._pressed.discard(key)
+        task = getattr(self, "_skill_holds", {}).pop(key, None)
+        if task:
+            task.cancel()
         if self._hold and self._hold["key"] == key:
             if self._hold_task:
                 self._hold_task.cancel()
@@ -681,6 +743,9 @@ class Module(BaseModule):
         self.log_event("舵机已重新初始化，保持住了；请重新让鸭子站好", cat="pad")
 
     async def _sit_toggle(self) -> None:
+        if self.config.mode == "radxa":
+            await self._request_slot("sitstand", "pad.sit_toggle")
+            return
         going_sit = self.ctx.hub.posture != "sitting"
         try:
             await self.hal.pose("sit" if going_sit else "stand")
@@ -689,8 +754,26 @@ class Module(BaseModule):
         self.log_event("坐下" if going_sit else "站起来", cat="pad")
 
     async def _request_slot(self, slot: str, source: str) -> dict:
+        if slot == "sit_toggle":
+            slot = "sitstand"
         if slot not in SLOTS:
             raise denied(f"没有 {slot} 这个动作槽；可用的：{'、'.join(SLOTS)}")
+        if self.config.mode == "radxa":
+            if not self._armed or self._drive_state != "ready":
+                raise denied("请先初始化并点击开始走，再触发动作")
+            if slot in ("walk", "stand"):
+                raise denied("行走请点开始走；站姿初始化请按 Start，不能作为一次性动作触发")
+            name = "sit_toggle" if slot == "sitstand" else slot
+            try:
+                result = await self.hal.robot_skill(name)
+            except Exception as exc:
+                raise hardware(f"动作 {name} 未接受：{exc}") from exc
+            if result.get("accepted") is not True:
+                raise denied(result.get("reason") or "robotd 未确认动作请求")
+            if source != "pad.hold":
+                self.emit("pad.slot", {"slot": slot, "source": source, "accepted": True})
+                self.log_event(f"robotd 已接受动作：{name}（不代表动作完成）", cat="pad")
+            return {**result, "requested": slot, "source": source}
         # 轮滑模式仍用 walk 槽，靠 gait 区分，motiond 侧选不同权重
         posture = self.ctx.hub.posture
         if posture in ("limp", "absent", "homing") and self.config.mode != "sim":
@@ -784,6 +867,7 @@ class Module(BaseModule):
             await asyncio.sleep(1.2)
 
     def _mark_lost(self) -> None:
+        self._cancel_skill_holds()
         self._connected = False
         self._source = None
         self._axes = {k: 0.0 for k in self._axes}

@@ -45,6 +45,17 @@ The legacy `drive` and `start` commands remain combined compatibility operations
 releases ownership. The new Studio lifecycle uses `control`, `stop`, and `policy`
 instead. Deploy Agent and Studio together; no robotd protocol change is required.
 
+## Loaded model actions
+
+On hardware, action keys and `pad.skill` go through `HAL.robot_skill` and the existing
+RobotdMotion driver socket to `robot.do`. They never substitute train-module state updates
+or a direct servo-pose fallback for a controller acknowledgement. A page must hold the current
+lease and the policy must already be ready; a skill does not initialize, enable or take over.
+The sitstand action requests `sit_toggle`, leaving the actual seat/rise state to robotd.
+An unavailable model is a refusal, not a broken transport, and does not discard the walking
+driver socket. A held roulade refreshes at 100 ms only while the original key, lease and
+virtual heartbeat remain valid; release, policy stop, inhibition and disconnect end refresh.
+
 ## Stop confirmation with an execution fault
 
 Policy-off confirmation accepts an explicit `execution.policy_enabled: false`

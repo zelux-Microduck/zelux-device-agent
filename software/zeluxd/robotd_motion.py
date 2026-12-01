@@ -8,6 +8,10 @@ DRIVE_CONFIRM_TIMEOUT_S = 1.5
 DRIVE_POLL_INTERVAL_S = 0.05
 
 
+class RobotdRefused(RuntimeError):
+    """A valid negative reply is not a broken driver socket."""
+
+
 class RobotdMotion:
     def __init__(self, path):
         self.path = str(path)
@@ -40,9 +44,9 @@ class RobotdMotion:
             if not isinstance(result, dict):
                 raise RuntimeError('missing robotd result')
             if result.get('accepted') is False:
-                raise RuntimeError(result.get('reason') or 'robotd refused request')
+                raise RobotdRefused(result.get('reason') or 'robotd refused request')
             if method in ('robot.stop', 'robot.enable', 'robot.move', 'robot.relax',
-                          'robot.driverSession') and result.get('accepted') is not True:
+                          'robot.driverSession', 'robot.do') and result.get('accepted') is not True:
                 raise RuntimeError('robotd did not acknowledge control request')
             return result
 
@@ -66,6 +70,11 @@ class RobotdMotion:
                     raise RuntimeError('robotd driver session disconnected')
                 try:
                     return await self._exchange(self._drive_reader, self._drive_writer, method, params)
+                except RobotdRefused:
+                    # An unavailable action must not release the live walking driver.
+                    if method != 'robot.do':
+                        await self._close_driver_session()
+                    raise
                 except asyncio.CancelledError:
                     # A missed velocity acknowledgement is not a disconnected socket.
                     # The next serialized RPC skips late responses using request IDs.
@@ -128,6 +137,19 @@ class RobotdMotion:
             raise RuntimeError(result.get('reason') or 'robotd did not accept init request')
         return result
 
+    async def skill(self, name):
+        """Trigger a loaded network on the existing driver, without implicit enable."""
+        if name not in ('sit_toggle', 'ground_pick', 'roulade', 'kick_left', 'kick_right'):
+            raise ValueError('unsupported robot skill')
+        epoch = self._epoch
+        async with self._control_lock:
+            if epoch != self._epoch or not self.enabled or self._drive_writer is None:
+                raise RuntimeError('请先初始化并点击开始走；动作不会自动启用策略')
+            result = await self.call('robot.do', {'skill': name})
+            if result.get('accepted') is not True:
+                raise RuntimeError(result.get('reason') or 'robotd 未确认动作请求')
+            return result
+
     async def _drive(self, on, epoch):
         self.enabled = False
         if on:
@@ -150,7 +172,7 @@ class RobotdMotion:
         else:
             current = await self.call('robot.health')
             execution = current.get('execution')
-            if not isinstance(execution, dict) or execution.get('profile') != 'hd1910-walk-v2':
+            if not isinstance(execution, dict) or execution.get('profile') not in ('hd1910-walk-v2', 'hd1910-skills-v1'):
                 raise RuntimeError(
                     'Current robotd does not declare the walk-v2 hold-current-pose exit contract; '
                     'the robot is parked but policy disable was not sent. Use relax or a compatible robotd.'

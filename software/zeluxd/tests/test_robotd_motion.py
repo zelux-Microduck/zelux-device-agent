@@ -3,15 +3,99 @@ import json
 import unittest
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
-from zeluxd.robotd_motion import RobotdMotion
+from zeluxd.robotd_motion import RobotdMotion, RobotdRefused
 from zeluxd.hal.radxa import RadxaHal
 from zeluxd.modules.pad import Module as Pad
 from zeluxd.hub import Hub
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_skills_require_live_policy_and_reuse_driver(self):
+        client = RobotdMotion('/test')
+        client.call = AsyncMock(return_value={'accepted': True})
+        with self.assertRaisesRegex(RuntimeError, '开始走'):
+            await client.skill('roulade')
+        client.call.assert_not_awaited()
+        client.enabled = True
+        client._drive_writer = object()
+        for name in ('roulade', 'sit_toggle', 'ground_pick', 'kick_left'):
+            self.assertTrue((await client.skill(name))['accepted'])
+            client.call.assert_awaited_with('robot.do', {'skill': name})
+        with self.assertRaises(ValueError):
+            await client.skill('stand')
+        client.call.return_value = {'accepted': False, 'reason': 'not loaded'}
+        with self.assertRaisesRegex(RuntimeError, 'not loaded'):
+            await client.skill('kick_right')
+        self.assertNotIn('robot.init', [call.args[0] for call in client.call.await_args_list])
+
+    async def test_unavailable_skill_keeps_existing_driver_connection(self):
+        client = RobotdMotion('/test')
+        client.enabled = True
+        client._drive_reader = client._drive_writer = object()
+        client._exchange = AsyncMock(side_effect=RobotdRefused('no skill configured'))
+        client._close_driver_session = AsyncMock()
+        with self.assertRaisesRegex(RobotdRefused, 'no skill'):
+            await client.skill('kick_right')
+        client._close_driver_session.assert_not_awaited()
+        self.assertTrue(client.enabled)
+
+    async def test_pad_skills_route_to_robotd_not_training_records_or_servo_pose(self):
+        pad = self.session_pad()
+        pad._drive_owner, pad._drive_generation = 'web', 7
+        pad._armed, pad._drive_state = True, 'ready'
+        pad.hal = SimpleNamespace(robot_skill=AsyncMock(return_value={'accepted': True}), pose=AsyncMock())
+        pad.emit = lambda *args: None
+        args = {'_client_session': 'web', 'lease_generation': 7}
+        for name, expected in [('roulade', 'roulade'), ('sitstand', 'sit_toggle'),
+                               ('sit_toggle', 'sit_toggle'), ('ground_pick', 'ground_pick')]:
+            result = await pad.cmd('skill', {**args, 'name': name})
+            self.assertTrue(result['accepted'])
+            pad.hal.robot_skill.assert_awaited_with(expected)
+        await pad._sit_toggle()
+        pad.hal.pose.assert_not_awaited()
+        for invalid in ({}, {**args, '_client_session': 'other'}, {**args, 'lease_generation': 6}):
+            with self.assertRaisesRegex(Exception, '控制权'):
+                await pad.cmd('skill', {**invalid, 'name': 'roulade'})
+        pad._armed = False
+        with self.assertRaisesRegex(Exception, '开始走'):
+            await pad.cmd('skill', {**args, 'name': 'roulade'})
+
+    async def test_pad_never_reports_refused_or_missing_model_as_triggered(self):
+        pad = self.session_pad()
+        pad._armed, pad._drive_state = True, 'ready'
+        pad.emit = Mock()
+        pad.hal = SimpleNamespace(robot_skill=AsyncMock(return_value={'accepted': False, 'reason': 'not loaded'}))
+        with self.assertRaisesRegex(Exception, 'not loaded'):
+            await pad._request_slot('kick_right', 'test')
+        pad.emit.assert_not_called()
+        for slot in ('stand', 'walk'):
+            with self.assertRaisesRegex(Exception, '一次性动作'):
+                await pad._request_slot(slot, 'test')
+
+    async def test_held_roll_refresh_stops_on_release_or_missing_page_heartbeat(self):
+        pad = self.session_pad()
+        pad._armed, pad._drive_state = True, 'ready'
+        pad._bindings = {'x': 'roulade'}
+        pad._pressed, pad._virtual_keys = {'x'}, {'x': 'web'}
+        pad._drive_owner = 'web'
+        pad._virtual_at = time.monotonic()
+        pad._hold = pad._hold_task = None
+        pad._request_slot = AsyncMock(return_value={'accepted': True})
+        pad._start_skill_hold('x')
+        await asyncio.sleep(.12)
+        pad._request_slot.assert_awaited_once()
+        await pad._release('x')
+        await asyncio.sleep(.12)
+        self.assertEqual(pad._request_slot.await_count, 1)
+        pad._pressed.add('x')
+        pad._virtual_at = time.monotonic() - 1
+        pad._start_skill_hold('x')
+        await asyncio.sleep(.12)
+        self.assertEqual(pad._request_slot.await_count, 1)
+        self.assertEqual(pad._skill_holds, {})
+
     async def test_stop_confirms_disabled_policy_and_preserves_fault_warning(self):
         fault = 'feedback unavailable or IMU not ready'
         execution = {'profile': 'hd1910-walk-v2', 'policy_enabled': False,
