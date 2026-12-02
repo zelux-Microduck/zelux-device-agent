@@ -27,6 +27,11 @@ def load_driver_selection(path: Path) -> dict[str, str]:
 
 
 def create_hal(ctx, selection: dict[str, str] | None = None) -> Hal:
+    if ctx.config.mode == "linux":
+        from .linux import LinuxHal
+
+        # A hardware failure is not permission to report simulated success.
+        return LinuxHal(ctx, selection=selection)
     if ctx.config.mode == "radxa":
         try:
             from .radxa import RadxaHal  # 真机实现（延迟导入，缺依赖时降级）

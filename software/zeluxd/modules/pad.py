@@ -235,13 +235,13 @@ class Module(BaseModule):
 
     # ---------------- 摇杆 ----------------
     def _op_sticks(self, args: dict) -> dict:
-        if self.config.mode == "radxa" and (
+        if self.config.mode in ("radxa", "linux") and (
                 type(args.get("lease_generation")) is not int
                 or not self._drive_owner
                 or args.get("_client_session") != self._drive_owner
                 or args.get("lease_generation") != self._drive_generation):
             return {"accepted": False, "reason": "虚拟手柄控制权已失效，请重新点开始走"}
-        if self.config.mode == "radxa" and self._armed and self._source == "device":
+        if self.config.mode in ("radxa", "linux") and self._armed and self._source == "device":
             return {"accepted": False, "reason": "实体手柄正在驾驶，请显式启用网页驾驶后接管"}
         seq = args.get("seq")
         if isinstance(seq, float) and seq.is_integer():    # JS 偶尔会把 3 传成 3.0，别为这个拒了
@@ -272,7 +272,7 @@ class Module(BaseModule):
         rx, ry = self._clamp1(args.get("rx", 0)), self._clamp1(args.get("ry", 0))
         self._axes.update({"lx": lx, "ly": ly, "rx": rx, "ry": ry})
         self._last_sticks = time.monotonic()
-        if self.config.mode == "radxa" and not self._armed:
+        if self.config.mode in ("radxa", "linux") and not self._armed:
             self._target = (0.0, 0.0, 0.0)
             return {"accepted": False, "reason": self._note or "请先启动策略", "seq": seq}
         self._armed = True
@@ -313,13 +313,13 @@ class Module(BaseModule):
                             and (self._drive_owner is None or (
                                 self._drive_owner == owner and self._drive_state in ("fault", "exiting")))
                             and getattr(self, "_retired_drive_lease", None) == (owner, generation))
-            if (self.config.mode == "radxa" and self._drive_owner is None
+            if (self.config.mode in ("radxa", "linux") and self._drive_owner is None
                     and self._drive_state == "off" and type(generation) is int
                     and generation + 1 == self._drive_generation
                     and getattr(self, "_last_policy_exit_lease", None) == (owner, generation)):
                 # Repeating the last completed exit is read-only, never a new stop.
                 return {"armed": False, "drive_state": "off", "already_off": True}
-            if (self.config.mode == "radxa" or ownership_only or policy_only) and not retired_exit and (
+            if (self.config.mode in ("radxa", "linux") or ownership_only or policy_only) and not retired_exit and (
                     type(generation) is not int or not self._drive_owner
                     or owner != self._drive_owner or generation != self._drive_generation):
                 if ownership_only:
@@ -344,7 +344,7 @@ class Module(BaseModule):
             await self._send_speed(0.0, 0.0, 0.0)
             if self._drive_generation != exiting_generation:
                 raise denied("退出驾驶请求已被更新的控制会话取代")
-            if self.config.mode == "radxa" and not ownership_only:
+            if self.config.mode in ("radxa", "linux") and not ownership_only:
                 self._drive_state = "exiting"
                 try:
                     result = await self.hal.drive(False)
@@ -373,7 +373,7 @@ class Module(BaseModule):
                     "policy_changed": not ownership_only,
                     "lease_generation": self._drive_generation if policy_only else None,
                     "speed": {"vx": 0.0, "vy": 0.0, "wz": 0.0}, **result}
-        if self.config.mode == "radxa":
+        if self.config.mode in ("radxa", "linux"):
             if not isinstance(owner, str) or not owner:
                 raise denied("驾驶控制必须来自一个有效的网页会话")
             # Revoke old authority and clear its pending target before installing a new generation.
@@ -436,7 +436,7 @@ class Module(BaseModule):
 
     async def _op_stop(self, args: dict) -> dict:
         """Zero velocity only; retain page ownership and policy state."""
-        if self.config.mode == "radxa" and (
+        if self.config.mode in ("radxa", "linux") and (
                 type(args.get("lease_generation")) is not int
                 or not self._drive_owner
                 or args.get("_client_session") != self._drive_owner
@@ -487,7 +487,7 @@ class Module(BaseModule):
         return await self._request_slot(name, "pad.skill")
 
     def _check_skill_owner(self, args: dict) -> None:
-        if self.config.mode == "radxa" and (
+        if self.config.mode in ("radxa", "linux") and (
                 not self._drive_owner or args.get("_client_session") != self._drive_owner
                 or type(args.get("lease_generation")) is not int
                 or args.get("lease_generation") != self._drive_generation):
@@ -502,7 +502,7 @@ class Module(BaseModule):
             raise denied(f"没有 {button} 这个键，可绑：{'、'.join(sorted(known))}")
         if slot and slot not in SLOTS and slot not in SYSTEM_ACTIONS:
             raise denied(f"没有 {slot} 这个槽位，可绑：{'、'.join(SLOTS + SYSTEM_ACTIONS)}")
-        if self.config.mode == "radxa" and slot in ("walk", "stand"):
+        if self.config.mode in ("radxa", "linux") and slot in ("walk", "stand"):
             raise denied("行走使用开始走按钮，站姿初始化使用 Start；不能绑定训练用 stand 模型")
         if not slot or slot == "none":
             # Keep the override: removing it resurrects the default at reload.
@@ -644,7 +644,7 @@ class Module(BaseModule):
             await self._sit_toggle()
         else:
             await self._request_slot(action, f"pad.key.{key}")
-            if action == "roulade" and self.config.mode == "radxa":
+            if action == "roulade" and self.config.mode in ("radxa", "linux"):
                 self._start_skill_hold(key)
 
     def _start_skill_hold(self, key: str) -> None:
@@ -705,7 +705,7 @@ class Module(BaseModule):
             return
         if key not in self._pressed:
             return
-        if self.config.mode == "radxa":
+        if self.config.mode in ("radxa", "linux"):
             # A local label is not a robotd mode acknowledgement. Do not claim a
             # switch when the verified walking chain has no confirmed roller path.
             self._hold = None
@@ -743,7 +743,7 @@ class Module(BaseModule):
         self.log_event("舵机已重新初始化，保持住了；请重新让鸭子站好", cat="pad")
 
     async def _sit_toggle(self) -> None:
-        if self.config.mode == "radxa":
+        if self.config.mode in ("radxa", "linux"):
             await self._request_slot("sitstand", "pad.sit_toggle")
             return
         going_sit = self.ctx.hub.posture != "sitting"
@@ -758,7 +758,7 @@ class Module(BaseModule):
             slot = "sitstand"
         if slot not in SLOTS:
             raise denied(f"没有 {slot} 这个动作槽；可用的：{'、'.join(SLOTS)}")
-        if self.config.mode == "radxa":
+        if self.config.mode in ("radxa", "linux"):
             if not self._armed or self._drive_state != "ready":
                 raise denied("请先初始化并点击开始走，再触发动作")
             if slot in ("walk", "stand"):

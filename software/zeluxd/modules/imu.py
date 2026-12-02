@@ -71,7 +71,7 @@ class Module(BaseModule):
         self._mount_calibration_revision: str | None = None
 
     async def start(self) -> None:
-        if self.config.mode == "radxa":
+        if self.config.mode in ("radxa", "linux"):
             self.spawn(self._poll_robotd())
 
     async def _poll_robotd(self) -> None:

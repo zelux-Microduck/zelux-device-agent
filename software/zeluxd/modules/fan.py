@@ -99,6 +99,11 @@ class Module(BaseModule):
 
     # ---------------- 命令 ----------------
     async def cmd(self, op: str, args: dict) -> dict:
+        from .hardware import hardware_lock
+        async with hardware_lock(self.ctx):
+            return await self._cmd(op, args)
+
+    async def _cmd(self, op: str, args: dict) -> dict:
         try:
             return await self._cmd(op, args)
         except FAN_ERRORS as exc:
@@ -144,6 +149,10 @@ class Module(BaseModule):
                                  if item.get("id") == identifier), None)
                 if not existing:
                     raise ZeluxError("找不到待启用的风扇实例，请刷新状态", "not_found")
+                await self._assert_detected_board()
+                topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
+                if topology:
+                    await topology.validate_instance(existing)
                 await self._assert_pwm_mapping_ready(existing)
             try:
                 result = await driver.set_enabled(identifier, op == "instance_enable")
@@ -203,6 +212,8 @@ class Module(BaseModule):
         return {"ok": True, **result}
 
     async def _pwm_setup(self, op: str, args: dict) -> dict:
+        if op != "pwm_setup_status":
+            await self._assert_detected_board()
         driver = self._require_instance_driver("pwm_setup")
         setup_op = op.removeprefix("pwm_setup_")
         pin_id = args.get("pin_id", "")
@@ -219,6 +230,15 @@ class Module(BaseModule):
         except FAN_ERRORS as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
 
+    async def _assert_detected_board(self):
+        topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
+        if topology:
+            from .hardware import load_catalog
+            try:
+                load_catalog(self.config).require_board((await topology.status())["board"])
+            except ValueError as exc:
+                raise ZeluxError(str(exc), "not_ready") from None
+
     async def _instance_create(self, args: dict) -> dict:
         driver = self._require_instance_driver("create_instance")
         self._require_instance_driver("pwm_setup")
@@ -227,6 +247,7 @@ class Module(BaseModule):
             raise ZeluxError("instance 参数必须是字典", "denied")
         if not instance:
             raise ZeluxError("instance 参数不能为空", "denied")
+        await self._assert_detected_board()
         instance_id = instance.get("id")
         if not instance_id:
             raise ZeluxError("instance 必须包含有效的 id", "denied")
@@ -277,6 +298,10 @@ class Module(BaseModule):
                 f"instance_id({instance_id}) 与 instance.id({instance_body_id}) 不匹配",
                 "denied"
             )
+        await self._assert_detected_board()
+        topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
+        if topology:
+            await topology.validate_instance(instance)
         if instance.get("enabled") is not False:
             await self._assert_pwm_mapping_ready(instance)
         try:
@@ -287,6 +312,9 @@ class Module(BaseModule):
         return {"ok": True, "result": result, "fan": self.state()["fan"]}
 
     async def _instance_delete(self, args: dict) -> dict:
+        topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
+        if topology and any(b["device_id"] == args.get("instance_id") for b in topology._stored().get("bindings", [])):
+            raise ZeluxError("该风扇仍绑定 HAT 接口，请先禁用并解绑", "resource_busy")
         driver = self._require_instance_driver("delete_instance")
         instance_id = args.get("instance_id")
         if not instance_id:

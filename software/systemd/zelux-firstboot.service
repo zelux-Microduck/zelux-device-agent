@@ -2,10 +2,10 @@
 Description=ZELUX first boot provisioning (password / rootfs grow / hostname / WiFi fallback)
 Documentation=file:///opt/zelux/current/software/README.md
 # 只在第一次开机干活；之后再跑就是读一下 /var/lib/zelux/.initialized 立刻退出
-Wants=network-online.target
-After=network-online.target zelux-fand.service
+After=network.target zelux-fand.service
 Before=zeluxd.service
 ConditionPathExists=!/var/lib/zelux/.initialized
+ConditionPathExists=/etc/zelux/image-firstboot.enabled
 
 [Service]
 Type=oneshot

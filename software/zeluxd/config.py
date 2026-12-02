@@ -18,8 +18,12 @@ def _flag(name: str, default: bool = False) -> bool:
 
 class Config:
     def __init__(self) -> None:
-        # sim = 本机模拟（无硬件）；radxa = 真机
+        # linux = shared hardware runtime; radxa remains a legacy alias.
         self.mode = os.environ.get("ZELUX_MODE", "sim").strip().lower()
+        if self.mode not in ("sim", "radxa", "linux"):
+            raise ValueError("ZELUX_MODE must be sim, linux or legacy radxa")
+        self.board_id = os.environ.get("ZELUX_BOARD_ID", "radxa-zero3w" if self.mode == "radxa" else "generic-linux" if self.mode == "linux" else "sim")
+        self.board_name = os.environ.get("ZELUX_BOARD_NAME", self.board_id)
         self.host = os.environ.get("ZELUX_HOST", "0.0.0.0")
         self.port = int(os.environ.get("ZELUX_PORT", "8000"))
         # 状态目录：放口令哈希、标定草稿、技能、模型、照片
@@ -41,9 +45,11 @@ class Config:
         # 调试：跳过 Origin 校验（仅本机开发）
         self.dev = _flag("ZELUX_DEV", False)
         # 硬件参数
-        self.servo_port = os.environ.get("ZELUX_SERVO_PORT", "/dev/ttyS2")
+        self.servo_port = os.environ.get("ZELUX_SERVO_PORT", "" if self.mode == "linux" else "/dev/ttyS2")
+        if self.mode == "linux" and not self.servo_port:
+            raise ValueError("Linux hardware mode requires an explicit board serial port")
         self.servo_baud = int(os.environ.get("ZELUX_SERVO_BAUD", "1000000"))
-        self.i2c_bus = int(os.environ.get("ZELUX_I2C_BUS", "3"))
+        self.i2c_bus = int(os.environ.get("ZELUX_I2C_BUS", "-1" if self.mode == "linux" else "3"))
         self.tof_addr = int(os.environ.get("ZELUX_TOF_ADDR", "0x52"), 16)
         self.fan_socket = os.environ.get("ZELUX_FAN_SOCK", "/run/zelux/fan.sock")
         self.robotctl = os.environ.get("ZELUX_ROBOTCTL", "/opt/robot/daemon/current/bin/robotctl")
@@ -51,11 +57,13 @@ class Config:
         self.robotd_socket = Path(os.environ.get("ZELUX_ROBOTD_SOCKET", "/run/robotd.sock"))
         self.robotd_imu_socket = os.environ.get(
             "ZELUX_ROBOTD_IMU_SOCK", "/run/zelux/robotd-imu.sock")
-        self.robotd_imu_publish = _flag("ZELUX_ROBOTD_IMU_PUBLISH", self.mode == "radxa")
+        self.robotd_imu_publish = _flag("ZELUX_ROBOTD_IMU_PUBLISH", self.mode in ("radxa", "linux"))
         self.fan_channels = [
             {"name": "顶部风扇", "pwm": 14, "gpio": 116, "pin": "GPIO3_C4", "tach": None},
             {"name": "主板散热", "pwm": 12, "gpio": 149, "pin": "GPIO4_C6/PIN_24", "tach": 150},
         ]
+        if self.mode == "linux":
+            self.fan_channels = []
         self._load_hardware()
 
     def _load_hardware(self) -> None:

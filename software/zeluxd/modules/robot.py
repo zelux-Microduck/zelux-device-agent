@@ -22,7 +22,7 @@ class Module(BaseModule):
         self._error = "等待 robotd 实时反馈"
 
     async def start(self):
-        if self.config.mode == "radxa":
+        if self.config.mode in ("radxa", "linux"):
             self.spawn(self._stream())
 
     def _accept(self, message):

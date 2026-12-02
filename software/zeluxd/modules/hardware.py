@@ -1,0 +1,327 @@
+"""Board detection and D1 connector binding. Fan service remains sole PWM owner."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import importlib.util
+import json
+import os
+from pathlib import Path
+import secrets
+import tempfile
+import time
+
+from .base import BaseModule
+from ..errors import ZeluxError
+
+
+def hardware_lock(ctx):
+    owner = getattr(ctx, "hub", None) or ctx
+    if not hasattr(owner, "hardware_config_lock"):
+        owner.hardware_config_lock = asyncio.Lock()
+    return owner.hardware_config_lock
+
+
+def load_catalog(config):
+    installed = Path("/usr/local/lib/zelux/hardware_catalog.py")
+    development = Path(__file__).resolve().parents[4] / "zelux-device-image/overlay/usr/local/lib/zelux/hardware_catalog.py"
+    path = Path(getattr(config, "hardware_catalog_lib", installed if installed.exists() else development))
+    spec = importlib.util.spec_from_file_location("zelux_hardware_catalog", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def atomic_json(path, data):
+    path = Path(path)
+    if path.is_symlink() or any(p.is_symlink() for p in path.parents):
+        raise ZeluxError("硬件配置路径不能是符号链接", "denied")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".hardware-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+class Module(BaseModule):
+    name = "hardware"
+
+    def __init__(self, ctx):
+        super().__init__(ctx)
+        self.path = Path(getattr(self.config, "topology_path", self.config.state_dir / "hardware-topology.json"))
+        self.root = Path(getattr(self.config, "hardware_root", "/"))
+        source = Path(__file__).resolve().parents[4] / "zelux-device-image/profiles"
+        self.boards = Path(getattr(self.config, "board_profiles", "/usr/share/zelux/boards" if Path("/usr/share/zelux/boards").exists() else source / "boards"))
+        self.hats = Path(getattr(self.config, "hat_profiles", "/usr/share/zelux/hats" if Path("/usr/share/zelux/hats").exists() else source / "hats"))
+        self.tokens = {}
+        self.cached = {"board": {"state": "identity_unavailable", "name": "正在检测主控", "id": None,
+                                 "status": "unknown", "compatible": [], "fingerprint": ""}}
+
+    async def start(self):
+        try:
+            self.cached = await self.status()
+        except Exception as exc:
+            self.cached = {"board": {"state": "identity_unavailable", "name": "无法检测主控", "id": None,
+                                     "status": "unknown", "compatible": [], "fingerprint": "", "reason": str(exc)}}
+
+    def state(self):
+        return {"hardware": self.cached}
+
+    def _stored(self):
+        if not self.path.exists():
+            return {"schema": "zelux.hardware-topology/v1", "hats": [], "bindings": []}
+        if self.path.is_symlink():
+            raise ZeluxError("拓扑路径不能是符号链接", "denied")
+        data = json.loads(self.path.read_text("utf-8"))
+        if not isinstance(data, dict) or data.get("schema") != "zelux.hardware-topology/v1":
+            raise ZeluxError("已保存的拓扑损坏；保留文件，不自动重置", "invalid_topology")
+        return data
+
+    def _logical(self, stored):
+        return {key: copy.deepcopy(stored.get(key, [] if key != "schema" else "zelux.hardware-topology/v1"))
+                for key in ("schema", "hats", "bindings")}
+
+    def _driver(self):
+        driver = getattr(self.hal, "fan", None)
+        if driver is None:
+            raise ZeluxError("风扇服务不可用", "unavailable")
+        return driver
+
+    async def status(self):
+        catalog = load_catalog(self.config)
+        board = catalog.detect_board(self.boards, self.root)
+        profiles = catalog.hat_catalog(self.hats)
+        stored = self._stored()
+        error, resolved = "", []
+        try:
+            resolved = catalog.resolve_topology(board, profiles, self._logical(stored))
+            if stored.get("board_fingerprint") and stored["board_fingerprint"] != board["fingerprint"]:
+                raise ValueError("主控身份或档案已变化，接口绑定需重新预检")
+        except ValueError as exc:
+            error = str(exc)
+        if resolved and not error:
+            try:
+                setup = (await self._driver().pwm_setup("status")).get("pwm_setup", {})
+                for route in resolved:
+                    try:
+                        route["runtime"] = catalog.runtime_route(route, setup.get("mapped_pins", []), self.root)
+                        route["ready"] = True
+                    except ValueError as exc:
+                        route.update(ready=False, reason=str(exc))
+            except Exception as exc:
+                for route in resolved:
+                    route.update(ready=False, reason=str(exc))
+        draft_path = self.path.with_name("hardware-draft.json")
+        draft = json.loads(draft_path.read_text("utf-8")) if draft_path.exists() else None
+        return {"board": board, "catalog": profiles, "topology": self._logical(stored), "draft": draft,
+                "revision": catalog.fingerprint(stored), "resolved": resolved,
+                "binding_error": error, "pending_operation": self.path.with_name("hardware-operation.json").exists()}
+
+    async def _plan(self, request):
+        if not isinstance(request, dict) or set(request) - {"topology", "fan", "electrical_confirmed"}:
+            raise ZeluxError("无效请求；主控身份是只读字段", "denied")
+        catalog = load_catalog(self.config)
+        status = await self.status()
+        try:
+            resolved = catalog.resolve_topology(status["board"], status["catalog"], request.get("topology"))
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ZeluxError(str(exc), "invalid_topology") from None
+        if status["pending_operation"]:
+            raise ZeluxError("前次操作结果尚未确认，请先只读核对/协调", "outcome_unknown")
+        inventory = (await self._driver().refresh()).get("inventory", {})
+        instances = inventory.get("instances", [])
+        setup = (await self._driver().pwm_setup("status")).get("pwm_setup", {})
+        pins = setup.get("mapped_pins", [])
+        actions = []
+        requested_ids = {r["device_id"] for r in resolved}
+        for old in status["topology"]["bindings"]:
+            if old["device_id"] not in requested_ids:
+                instance = next((i for i in instances if i["id"] == old["device_id"]), None)
+                if instance and instance.get("enabled") is not False:
+                    raise ZeluxError("先显式禁用风扇并确认散热保障，才能解绑或删除 HAT", "resource_busy")
+        for route in resolved:
+            try:
+                runtime = catalog.runtime_route(route, pins, self.root)
+            except ValueError as exc:
+                raise ZeluxError(str(exc), "not_ready", pin_id=route["pwm_pin_id"]) from None
+            mapping, tach_gpio = runtime["pwm"], runtime["tach_gpio"]
+            pin = {"id": runtime["pwm_pin"], **mapping}
+            existing = next((i for i in instances if i.get("id") == route["device_id"]), None)
+            if existing:
+                if (existing.get("pwm_pin") != pin["id"] or
+                        any(existing.get("pwm", {}).get(k) != v for k, v in mapping.items() if k != "pin_id") or
+                        existing.get("tach_gpio") != tach_gpio):
+                    raise ZeluxError("旧实例接线不一致；禁止关联时修改硬件，请先保留旧配置并单独迁移", "mapping_mismatch")
+                actions.append({"action": "associate", "instance": existing})
+            else:
+                params = request.get("fan")
+                if not isinstance(params, dict) or set(params) - {"name", "active_low", "period_ns", "pulses_per_rev"}:
+                    raise ZeluxError("新增风扇需要名称、明确极性、周期和每转脉冲", "denied")
+                if (not isinstance(params.get("name"), str) or not 1 <= len(params["name"]) <= 64 or
+                        type(params.get("active_low")) is not bool or type(params.get("period_ns")) is not int or
+                        not 1000 <= params["period_ns"] <= 10000000 or type(params.get("pulses_per_rev")) is not int or
+                        not 1 <= params["pulses_per_rev"] <= 16):
+                    raise ZeluxError("风扇参数无效，不能猜测极性或周期", "denied")
+                actions.append({"action": "create_disabled", "instance": {
+                    "id": route["device_id"], "driver_id": "zelux.fan.radxa-pwm", "enabled": False,
+                    "pwm": mapping, "pwm_pin": pin["id"], "tach_gpio": tach_gpio, **params}})
+            for other in instances:
+                if other.get("id") == route["device_id"]:
+                    continue
+                other_pwm = other.get("pwm", {})
+                if ((other_pwm.get("chip"), other_pwm.get("channel")) == (pin["chip"], pin["channel"]) or
+                        other.get("pwm_pin") == pin["id"] or
+                        (route["tach"] and "-pin24-" in str(other.get("pwm_pin", ""))) or
+                        (tach_gpio is not None and other.get("tach_gpio") == tach_gpio)):
+                    raise ZeluxError("J7 物理资源已被其他风扇占用（含已禁用实例）", "resource_busy")
+        if resolved and request.get("electrical_confirmed") is not True:
+            raise ZeluxError("请确认 D1 实物、J7 供电、转接电路、电平与 FG 上拉", "denied")
+        plan = {"board": status["board"], "revision": status["revision"], "topology": request["topology"],
+                "resolved": resolved, "actions": actions, "inventory": inventory}
+        return plan, catalog.fingerprint(plan)
+
+    async def validate_instance(self, instance):
+        """Called on every bound fan enable/update, not merely at creation."""
+        status = await self.status()
+        binding = next((b for b in status["topology"]["bindings"] if b["device_id"] == instance.get("id")), None)
+        if not binding:
+            return
+        if status["binding_error"] or status["pending_operation"]:
+            raise ZeluxError(status["binding_error"] or "拓扑操作结果尚未确认", "not_ready")
+        route = next(r for r in status["resolved"] if r["device_id"] == instance["id"])
+        if instance.get("pwm_pin") != route["pwm_pin_id"]:
+            raise ZeluxError("已绑定 J7 的实例不能改成其他引脚；先禁用并解绑", "mapping_mismatch")
+        # Reuse complete read-only association checks for current kernel resources.
+        await self._plan({"topology": status["topology"], "electrical_confirmed": True})
+        current = next(i for i in (await self._driver().refresh())["inventory"]["instances"] if i["id"] == instance["id"])
+        for key in ("pwm", "pwm_pin", "tach_gpio", "active_low", "period_ns", "pulses_per_rev"):
+            if instance.get(key) != current.get(key):
+                raise ZeluxError("接口绑定期间不能修改硬件参数；先禁用并解绑", "mapping_mismatch")
+
+    async def cmd(self, op, args):
+        from .fan import FAN_ERRORS
+        try:
+            return await self._cmd(op, args)
+        except FAN_ERRORS as exc:
+            raise ZeluxError(exc.message, getattr(exc, "code", "unavailable")) from None
+
+    async def _cmd(self, op, args):
+        if op == "op":
+            op = args.get("op", "status")
+        fields = {"status": set(), "catalog": set(), "reconcile": set(), "save_draft": {"request"},
+                  "preview": {"request"}, "apply": {"token", "confirm"},
+                  "pwm_preview": {"topology", "device_id"},
+                  "pwm_apply": {"topology", "device_id", "token", "confirm"},
+                  "pwm_rollback": {"topology", "device_id", "confirm"}}
+        if op not in fields or set(args) - (fields[op] | {"op"}):
+            raise ZeluxError("无效硬件请求；不接受客户端主控型号、路径或资源覆盖", "denied")
+        if "token" in args and (not isinstance(args["token"], str) or len(args["token"]) > 128):
+            raise ZeluxError("无效确认令牌", "denied")
+        async with hardware_lock(self.ctx):
+            if op in ("status", "catalog"):
+                self.cached = await self.status()
+                return {"ok": True, "hardware": self.cached}
+            if op == "save_draft":
+                draft = args.get("request")
+                if len(json.dumps(draft)) > 32768:
+                    raise ZeluxError("草稿过大", "denied")
+                atomic_json(self.path.with_name("hardware-draft.json"), draft)
+                return {"ok": True, "applied": False}
+            if op == "preview":
+                plan, signature = await self._plan(args.get("request"))
+                self.tokens = {k: v for k, v in self.tokens.items() if v[0] > time.monotonic()}
+                token = secrets.token_urlsafe(24)
+                if len(self.tokens) >= 32:
+                    self.tokens.clear()
+                self.tokens[token] = (time.monotonic() + 120, copy.deepcopy(args["request"]), signature)
+                return {"ok": True, "token": token, "plan": plan, "expires_in_s": 120}
+            if op == "apply":
+                entry = self.tokens.pop(args.get("token", ""), None)
+                if args.get("confirm") is not True or not entry or entry[0] <= time.monotonic():
+                    raise ZeluxError("确认令牌无效或过期，请重新预览", "stale_revision")
+                plan, signature = await self._plan(entry[1])
+                if signature != entry[2]:
+                    raise ZeluxError("配置、主控或资源已变化，请重新预览", "stale_revision")
+                await self._apply(plan)
+                self.cached = await self.status()
+                return {"ok": True, "hardware": self.cached, "outputs_enabled": False}
+            if op in ("pwm_preview", "pwm_apply", "pwm_rollback"):
+                catalog = load_catalog(self.config)
+                status = await self.status()
+                if op != "pwm_preview" and status["pending_operation"]:
+                    raise ZeluxError("前次操作结果未确认，先核对操作记录", "outcome_unknown")
+                topology = args.get("topology", status["topology"])
+                try:
+                    routes = catalog.resolve_topology(status["board"], status["catalog"], topology)
+                except ValueError as exc:
+                    raise ZeluxError(str(exc), "denied") from None
+                route = next((r for r in routes if r["device_id"] == args.get("device_id")), None)
+                if not route:
+                    raise ZeluxError("请先选择 D1/J7 绑定", "denied")
+                if op != "pwm_preview" and args.get("confirm") is not True:
+                    raise ZeluxError("设备树修改需要明确确认", "denied")
+                return await self._driver().pwm_setup(op.removeprefix("pwm_"), pin_id=route["pwm_pin_id"],
+                    token=args.get("token", ""), confirm=args.get("confirm") is True)
+            if op == "reconcile":
+                pending = self.path.with_name("hardware-operation.json")
+                if pending.exists():
+                    receipt = json.loads(pending.read_text("utf-8"))
+                    instances = (await self._driver().refresh())["inventory"]["instances"]
+                    # Only clear if compensation is confirmed or commit already completed.
+                    committed = load_catalog(self.config).fingerprint(self._stored()) == receipt["after_revision"]
+                    remaining = [i for i in instances if i.get("id") in receipt["created_ids"]]
+                    if not committed and remaining:
+                        raise ZeluxError("残留禁用实例需先核对并删除，保留操作记录", "outcome_unknown")
+                    pending.unlink()
+                self.cached = await self.status()
+                return {"ok": True, "hardware": self.cached}
+            raise ZeluxError("不支持的硬件操作", "unsupported")
+
+    async def _apply(self, plan):
+        catalog = load_catalog(self.config)
+        before = self._stored()
+        after = {**plan["topology"], "board_id": plan["board"]["id"],
+                 "board_fingerprint": plan["board"]["fingerprint"], "electrical_confirmed": bool(plan["resolved"])}
+        # backup/ belongs to the root installer and contains privileged /etc backups.
+        # Keep Agent-owned topology snapshots separate; never relax that directory.
+        backup = self.path.parent / "hardware-backups" / ("hardware-" + str(time.time_ns()) + ".json")
+        pending = self.path.with_name("hardware-operation.json")
+        receipt = {"backup": str(backup), "created_ids": [a["instance"]["id"] for a in plan["actions"] if a["action"] == "create_disabled"],
+                   "after_revision": catalog.fingerprint(after), "plan": plan}
+        try:
+            atomic_json(backup, before)
+            atomic_json(pending, receipt)
+        except OSError as exc:
+            raise ZeluxError(
+                "HAT 配置备份或操作记录无法写入；尚未修改风扇或拓扑。"
+                "请检查 Agent 状态目录及 hardware-backups 的写入权限；不要放宽系统 backup 目录权限。"
+                f" ({exc})", "storage_unavailable") from None
+        created = []
+        try:
+            for action in plan["actions"]:
+                if action["action"] == "create_disabled":
+                    result = await self._driver().create_instance(action["instance"])
+                    if result.get("ok") is not True:
+                        raise ZeluxError("风扇服务未确认创建结果", "outcome_unknown")
+                    created.append(action["instance"]["id"])
+            atomic_json(self.path, after)
+        except Exception:
+            # Never replay an unacknowledged create. Keep the journal for read-only reconciliation.
+            for identifier in reversed(created):
+                try:
+                    inventory = (await self._driver().refresh())["inventory"]["instances"]
+                    actual = next((i for i in inventory if i.get("id") == identifier), None)
+                    expected = next(a["instance"] for a in plan["actions"] if a["instance"]["id"] == identifier)
+                    if actual and actual.get("enabled") is False and all(actual.get(k) == v for k, v in expected.items()):
+                        await self._driver().delete_instance(identifier)
+                except Exception:
+                    pass
+            raise
+        pending.unlink()

@@ -203,6 +203,8 @@ class Module(BaseModule):
             return await self._bus(args)
         if op == "direction":
             return await self._direction(args)
+        if op == "protocol":
+            return await self._protocol(args)
         if op == "read":
             return await self._read(args)
         if op == "write":
@@ -234,6 +236,95 @@ class Module(BaseModule):
         raise unsupported(f"servos 不支持 {op}")
 
     # ---------------- 总线会话 ----------------
+    async def _protocol(self, args: dict) -> dict:
+        """Live robotd or the restricted offline helper owns config writes; no serial IO."""
+        action = args.get("action", "status")
+        if action not in ("status", "save", "restart") or set(args) - {"action", "protocol", "expected", "confirmed", "instance_id", "supported"}:
+            raise denied("舵机协议仅支持读取、确认保存和安全重启")
+        params = {"action": action}
+        if action == "restart":
+            if (args.get("confirmed") is not True or args.get("supported") is not True
+                    or args.get("expected") not in ("feetech-sts", "dynamixel2")
+                    or not isinstance(args.get("instance_id"), str) or not args["instance_id"]):
+                raise denied("请确认机械支撑、断开舵机电源并重新读取协议状态后重启")
+            params.update(expected=args["expected"], instance_id=args["instance_id"], confirmed=True, supported=True)
+        if action == "save":
+            if args.get("confirmed") is not True:
+                raise denied("请明确确认协议变更；仅保存，不在线切换")
+            if args.get("protocol") not in ("feetech-sts", "dynamixel2") or args.get("expected") not in ("feetech-sts", "dynamixel2"):
+                raise denied("无效协议或过期配置，请重新读取")
+            params.update(protocol=args["protocol"], expected=args["expected"], confirmed=True)
+        writer = None
+        try:
+            try:
+                reader, writer = await asyncio.wait_for(asyncio.open_unix_connection(str(self.config.robotd_socket)), 3)
+            except (FileNotFoundError, ConnectionRefusedError):
+                if action == "restart":
+                    raise hardware("robotd 未运行，无法重启；请重新读取协议，未启动服务") from None
+                return await self._offline_protocol(params)
+            writer.write((json.dumps({"jsonrpc": "2.0", "id": 1, "method": "robot.servoProtocol", "params": params}) + "\n").encode())
+            await asyncio.wait_for(writer.drain(), 3)
+            response = json.loads(await asyncio.wait_for(reader.readline(), 6))
+            if not isinstance(response, dict) or response.get("id") != 1:
+                raise hardware("robotd 协议配置响应格式或请求编号无效，请检查配套程序；未确认操作结果")
+            if response.get("error"):
+                error = response["error"]
+                if not isinstance(error, dict):
+                    raise hardware("robotd 返回了无效的协议配置错误响应")
+                code = error.get("code")
+                message = str(error.get("message", "未提供原因"))[:600]
+                if code == -32601:
+                    raise hardware(f"运行中的 robotd 缺少 robot.servoProtocol 接口（{code}：{message}）。请重新编译并部署配套 robotd/robotctl（当前源码 API46）；只更新 Studio、Agent 或重打安装包无效")
+                raise hardware(f"robotd 拒绝协议配置请求（{code}）：{message}；未确认操作结果")
+            result = response.get("result")
+            if not isinstance(result, dict) or result.get("accepted") is not True:
+                raise denied(result.get("reason", "robotd 未确认协议配置") if isinstance(result, dict) else "无效协议响应")
+            if result.get("schema") != "zelux.servo-protocol/v1":
+                raise hardware("robotd 返回了无效协议配置，不能确认保存结果")
+            return result
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            raise hardware(f"无法确认协议配置结果，请重新读取，勿重复提交：{exc}") from None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
+    async def _offline_protocol(self, params: dict) -> dict:
+        # Fixed installed paths only: never silently write a different robot's config when
+        # this Agent has been explicitly pointed at another socket or config file.
+        if (str(self.config.robotd_socket) != "/run/robotd.sock"
+                or str(getattr(self.config, "robotd_config", "/etc/robot/robotd.toml")) != "/etc/robot/robotd.toml"):
+            raise denied("自定义 robotd 路径不支持离线配置，请检查服务及 socket 设置")
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(asyncio.open_unix_connection("/run/zelux/robot-config.sock"), 3)
+            writer.write((json.dumps(params) + "\n").encode())
+            await asyncio.wait_for(writer.drain(), 3)
+            response = json.loads(await asyncio.wait_for(reader.readline(), 12))
+            if not isinstance(response, dict) or response.get("ok") is not True:
+                raise denied(response.get("error", "离线协议配置未确认") if isinstance(response, dict) else "无效离线响应")
+            result = response.get("result")
+            if (not isinstance(result, dict) or result.get("schema") != "zelux.servo-protocol/v1"
+                    or result.get("accepted") is not True or result.get("daemon_running") is not False
+                    or result.get("runtime") is not None or result.get("saved") not in ("feetech-sts", "dynamixel2")
+                    or result.get("pending_restart") is not False or result.get("pending_start") is not True):
+                raise hardware("离线配置响应无效，请重新读取核对；未启动服务")
+            return result
+        except (FileNotFoundError, ConnectionRefusedError):
+            raise hardware("robotd 未运行，离线协议配置服务也未就绪；请部署并启用配套 zelux-robot-configd 和 robotctl，无需手动编辑配置文件") from None
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            raise hardware(f"离线协议配置结果未确认，请重新读取，勿重复保存：{exc}") from None
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except OSError:
+                    pass
+
     async def _direction(self, args: dict) -> dict:
         """robotd owns both the persistent direction config and its runtime application."""
         action = args.get("action", "status")

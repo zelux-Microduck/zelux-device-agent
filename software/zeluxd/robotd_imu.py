@@ -102,7 +102,7 @@ class RobotdImu:
         ticks = (health.get("control_loop") or {}).get("ticks", 0)
         ticking = isinstance(ticks, int) and not isinstance(ticks, bool) and ticks > 0
         configured_source = catalog.get("config", {}).get("imu", {}).get("source")
-        agent_calibration = (self.config.mode != "radxa" or
+        agent_calibration = (self.config.mode not in ("radxa", "linux") or
                              (fresh and configured_source == "ipc" and self._last_source == "ipc"))
         imu_config = catalog.get("config", {}).get("imu", {})
         correction = imu_config.get("mount_correction_wxyz")
@@ -204,7 +204,7 @@ class RobotdImu:
                 "gyro_max_rad_s": round(motion, 4), "samples": count}
 
     async def save_mount_correction(self, correction, expected):
-        if self.config.mode != "radxa":
+        if self.config.mode not in ("radxa", "linux"):
             raise ZeluxError("模拟模式不能修改真实 robotd 配置", "denied")
         async with self._lock:
             await self._read()
@@ -231,7 +231,7 @@ class RobotdImu:
             return {"ok": True, "saved": True, "management": self.view()}
 
     async def select(self, model, expected):
-        if self.config.mode != "radxa":
+        if self.config.mode not in ("radxa", "linux"):
             raise ZeluxError("模拟模式不能修改真实 robotd 配置", "denied")
         async with self._lock:
             try:
@@ -257,7 +257,7 @@ class RobotdImu:
                 raise
 
     async def restart(self, expected, confirm, supported):
-        if self.config.mode != "radxa" or confirm is not True or supported is not True:
+        if self.config.mode not in ("radxa", "linux") or confirm is not True or supported is not True:
             raise ZeluxError("请先确认机械支撑、停止运动和现场断电看护，再重启 robotd", "denied")
         async with self._lock:
             await self._read()

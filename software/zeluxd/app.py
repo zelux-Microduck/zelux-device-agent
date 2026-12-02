@@ -44,7 +44,8 @@ def _hello() -> dict:
         "caps": {"sim": CONFIG.mode == "sim", "modules": sorted(hub.modules)},
         # v1.1 结构化协商字段
         "device": {"id": hub.duck.get("label", "zelux-duck"),
-                   "model": "microduck-sim" if CONFIG.mode == "sim" else "microduck-radxa-zero3w",
+                   "model": "microduck-sim" if CONFIG.mode == "sim" else f"microduck-{CONFIG.board_id}",
+                   "board": {"id": CONFIG.board_id, "name": CONFIG.board_name},
                    "hw_revision": None},
         "versions": {"agent": __version__, "protocol": PROTOCOL_VERSION,
                      "driver_api": DRIVER_API_VERSION,

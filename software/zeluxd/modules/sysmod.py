@@ -23,7 +23,15 @@ class Module(BaseModule):
 
     def state(self) -> dict:
         return {"sys": {"version": __version__, "uptime_s": round(time.time() - self.ctx.hub.started_at),
-                        "backend": self.config.mode, "hostname": self._hostname()}}
+                        "backend": self.config.mode, "hostname": self._hostname(),
+                        "board": self._board()}}
+
+    def _board(self) -> dict:
+        hardware = getattr(self.ctx.hub, "modules", {}).get("hardware")
+        if hardware:
+            return hardware.cached.get("board", {})
+        return {"id": getattr(self.config, "board_id", "unknown"),
+                "name": getattr(self.config, "board_name", "unknown")}
 
     def _hostname(self) -> str:
         try:
@@ -35,7 +43,8 @@ class Module(BaseModule):
 
     async def cmd(self, op: str, args: dict) -> dict:
         if op == "info":
-            return {"version": __version__, "backend": self.config.mode, "state_dir": str(self.config.state_dir)}
+            return {"version": __version__, "backend": self.config.mode,
+                    "board": self._board(), "state_dir": str(self.config.state_dir)}
         if op == "logs":
             items = list(self.ctx.hub.log_bus.items)[-int(args.get("n", 200)):]
             return {"items": items}

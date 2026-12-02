@@ -177,7 +177,10 @@ class RadxaHal(Hal):
                 pass
 
     def info(self) -> dict:
-        return {"backend": "radxa", "driver_source": DRIVER_SOURCE, "drivers": self.driver_report,
+        return {"backend": self.backend,
+                "board": {"id": getattr(self.ctx.config, "board_id", "radxa-zero3w"),
+                          "name": getattr(self.ctx.config, "board_name", "Radxa ZERO 3W")},
+                "driver_source": DRIVER_SOURCE, "drivers": self.driver_report,
                 "servo": self.servo.info() if self.servo else {"available": False},
                 "imu": self.imu.info() if self.imu else {"available": False},
                 "tof": self.tof.info() if self.tof else {"available": False},
@@ -231,10 +234,10 @@ class RadxaHal(Hal):
 
     # ---------------- 传感器 ----------------
     def snapshot_imu(self) -> dict:
-        return self.imu.snapshot_imu()
+        return self.imu.snapshot_imu() if self.imu else {"available": False, "why": "IMU adapter not configured"}
 
     def snapshot_tof(self) -> dict:
-        return self.tof.snapshot_tof()
+        return self.tof.snapshot_tof() if self.tof else {"available": False, "why": "I2C bus not configured"}
 
     def snapshot_fan(self) -> dict:
         return self.fan.snapshot_fan()

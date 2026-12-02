@@ -104,7 +104,7 @@ class FanHelper:
             await asyncio.wait_for(writer.drain(), timeout=self.timeout)
             line = await asyncio.wait_for(reader.readline(), timeout=response_timeout)
         except (OSError, asyncio.TimeoutError) as exc:
-            if payload.get("op") not in ("status", "ping", "get", "temp", "validate"):
+            if payload.get("op") not in ("status", "ping", "get", "temp", "validate", "pwm_readiness"):
                 raise FanOutcomeUnknown("请求已发送，但未收到确认，操作结果未知；请刷新状态，不要重复创建", str(exc)) from None
             raise FanUnavailable(f"风扇服务请求失败：{exc}", "检查 zelux-fand 服务日志") from None
         finally:
@@ -116,7 +116,7 @@ class FanHelper:
         try:
             response = json.loads(line.decode("utf-8", "replace"))
         except (ValueError, UnicodeDecodeError):
-            if payload.get("op") not in ("status", "ping", "get", "temp", "validate"):
+            if payload.get("op") not in ("status", "ping", "get", "temp", "validate", "pwm_readiness"):
                 raise FanOutcomeUnknown("服务确认响应缺失或无效，操作结果未知；请刷新核对，不要重放写入") from None
             raise FanUnavailable("风扇服务返回了无效 JSON；Agent 与风扇服务版本可能不兼容") from None
         if not isinstance(response, dict):
@@ -310,6 +310,7 @@ class RadxaFan:
     def snapshot_fan(self) -> dict:
         status = self._snapshot
         return {"mode": self.mode, "pct": status.get("pct", DEFAULT_PCT),
+                "topology_blocked": status.get("topology_blocked", {}),
                 "status_stale": status.get("status_stale", True),
                 "temp": status.get("temp"), "curve": self.curve,
                 "items": [dict(item) for item in status.get("items", []) if isinstance(item, dict)],
