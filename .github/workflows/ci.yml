@@ -26,6 +26,13 @@ jobs:
           ref: 584b63d7e27ea6534d171b85a92918d432a7e2ac
           path: zelux-fan
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zelux-Microduck/zelux-device-image
+          token: ${{ secrets.ZELUX_CI_READ_TOKEN || github.token }}
+          ref: feedb22f65266fa2d13b34423e2efb18194b85a6
+          path: zelux-device-image
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "${{ matrix.python-version }}"}
       - run: python tools/check_version.py
