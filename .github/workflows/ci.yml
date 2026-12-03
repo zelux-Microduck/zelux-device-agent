@@ -1,29 +1,42 @@
 name: ci
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
 jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix: {python-version: ["3.11", "3.13"]}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: zelux-device-agent
     steps:
       - uses: actions/checkout@v4
+        with: {path: zelux-device-agent, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with:
+          repository: zelux-Microduck/zelux-device-drivers
+          ref: 5100b6fb80a581a4b73a7fdfc9e10a2f00efb9dd
+          path: zelux-device-drivers
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: zelux-Microduck/zelux-fan
+          ref: bae152e30d7232a39b9cf36f6cce72c63eed1475
+          path: zelux-fan
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with: {python-version: "${{ matrix.python-version }}"}
       - run: python tools/check_version.py
-      - run: pip install -r software/requirements.txt
-      - working-directory: software
+      - run: python -m pip install -r software/requirements.txt -e ../zelux-device-drivers pytest==8.4.2 build==1.3.0
+      - name: Run every Agent regression with real companion driver imports
+        env:
+          PYTHONPATH: software
         run: |
-          python -m zeluxd.tests.test_protocol_drivers
-          python -m zeluxd.tests.test_hal_selection
-          python -m zeluxd.tests.test_hardware_config
-          python -m unittest zeluxd.tests.test_robotd_imu_management zeluxd.tests.test_robotd_imu_process -v
-          python -m zeluxd.tests.test_imu_mount_calibration
-          python -m zeluxd.tests.test_firmware
-          python -m zeluxd.tests.test_servo_proto
-          python -m unittest zeluxd.tests.test_servo_robotd_proxy zeluxd.tests.test_servo_merged_features -v
-          python -m zeluxd.tests.test_avoid
-          python -m zeluxd.tests.test_train_manifest
-          python -m zeluxd.tests.test_skills
-      - run: pip install build && python -m build
+          for test in software/zeluxd/tests/test_*.py; do
+            python -m pytest -q "$test"
+          done
+      - run: python -m build
       - uses: actions/upload-artifact@v4
-        with: {name: "agent-${{ matrix.python-version }}", path: dist/}
+        with: {name: "agent-${{ matrix.python-version }}", path: zelux-device-agent/dist/, if-no-files-found: error}
