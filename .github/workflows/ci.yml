@@ -17,13 +17,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-device-drivers
-          ref: a703c18f6b1575f3b93a7f32c268fb5a0d45dba2
+          ref: a703c18a5e3db9fc25ca793840ae51acefc22b33
           path: zelux-device-drivers
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-fan
-          ref: 584b63d6f83ed4bc5dd4ed031b6b1a37a28c56b0
+          ref: 584b63d7e27ea6534d171b85a92918d432a7e2ac
           path: zelux-fan
           persist-credentials: false
       - uses: actions/setup-python@v5
