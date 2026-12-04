@@ -380,9 +380,8 @@ class Module(BaseModule):
         owners = self._store.get("owners") or {}
         det = self._detector_path()
         return {"vision": {
-            # camera 先乐观报 online：HAL 有拍照能力就说明有摄像头，
-            # 真拍不出图时 _capture 会把原因写进 camera_reason 并翻成 offline
-            "camera": "offline" if self._cam_err else "online",
+            # Online means an actual image was captured, not merely a HAL method exists.
+            "camera": "offline" if self._cam_err else ("online" if self._last_shot or getattr(self, '_last_preview', False) else "unknown"),
             "camera_reason": self._cam_err,
             "following": self._following,
             "follow_reason": self._follow_why,
@@ -464,6 +463,14 @@ class Module(BaseModule):
 
         if op == "snapshot":
             return await self._snapshot()
+        if op == 'preview':
+            path = Path(self.config.state_dir) / 'camera-preview.png'
+            if not await self.hal.camera_snapshot(str(path)) or not path.is_file():
+                self._cam_err = str(getattr(getattr(self.hal, 'camera', None), 'last_error', '') or '摄像头预览未出图')[:2048]
+                raise ZeluxError(self._cam_err, 'hardware')
+            self._cam_err = ''
+            self._last_preview = True
+            return {'ok': True, 'url': '/api/camera/preview'}
         if op == "enroll":
             return await self._enroll(args)
         if op == "follow":
@@ -491,7 +498,9 @@ class Module(BaseModule):
             self._cam_err = f"拍照失败：{exc}"
             raise ZeluxError(f"{self._cam_err}（检查 CSI 排线，或换 usb 摄像头）", "hardware") from None
         if not ok or not path.exists():
-            self._cam_err = "摄像头没出图：检查 CSI 排线插到底、没有别的进程占着 /dev/video0"
+            camera = getattr(self.hal, 'camera', None)
+            detail = getattr(camera, 'last_error', '')
+            self._cam_err = "摄像头没出图：" + (str(detail)[:2048] if detail else "检查 CSI 驱动、采集工具及设备占用")
             raise ZeluxError(self._cam_err, "hardware")
         self._cam_err = ""
         self._last_shot = name

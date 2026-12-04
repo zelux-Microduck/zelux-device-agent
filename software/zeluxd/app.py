@@ -176,6 +176,16 @@ async def api_shot(request: Request, name: str):
     return FileResponse(path)
 
 
+@app.get('/api/camera/preview')
+async def api_camera_preview(request: Request):
+    if not auth.session(request.cookies.get(COOKIE)):
+        return JSONResponse({'ok': False}, status_code=401)
+    path = CONFIG.state_dir / 'camera-preview.png'
+    if not path.is_file():
+        return JSONResponse({'ok': False, 'error': '尚无预览帧'}, status_code=404)
+    return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-store'})
+
+
 # ------------------------------------------------------------------ WebSocket
 @app.websocket("/ws")
 async def ws_endpoint(ws: WebSocket):
