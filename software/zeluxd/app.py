@@ -11,12 +11,14 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import anyio
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .auth import Auth
+from .camera_response import CameraStreamingResponse
 from .config import CONFIG
 from .errors import ZeluxError
 from .hub import Hub, system_info
@@ -184,6 +186,47 @@ async def api_camera_preview(request: Request):
     if not path.is_file():
         return JSONResponse({'ok': False, 'error': '尚无预览帧'}, status_code=404)
     return FileResponse(path, media_type='image/png', headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/api/camera/stream')
+async def api_camera_stream(request: Request):
+    if not auth.session(request.cookies.get(COOKIE)):
+        return JSONResponse({'ok': False}, status_code=401)
+    camera = getattr(hub.hal, 'camera', None)
+    factory = getattr(camera, 'preview_frames', None)
+    if factory is None:
+        return JSONResponse({'error': '当前摄像头驱动不支持连续预览'}, status_code=503)
+    frames = factory()
+    try:
+        first = await asyncio.wait_for(anext(frames), 12)
+    except BaseException as exc:
+        with anyio.CancelScope(shield=True):
+            try:
+                await frames.aclose()
+            finally:
+                wait = getattr(camera, 'wait_preview_closed', None)
+                if wait:
+                    await wait()
+        if not isinstance(exc, Exception):
+            raise
+        return JSONResponse({'error': str(exc)}, status_code=503)
+
+    async def body():
+        frame = first
+        while True:
+            if not auth.session(request.cookies.get(COOKIE)):
+                return
+            yield (b'--frame\r\nContent-Type: image/jpeg\r\nContent-Length: '
+                   + str(len(frame)).encode() + b'\r\n\r\n' + frame + b'\r\n')
+            try:
+                frame = await anext(frames)
+            except Exception:
+                log.warning('Camera preview ended', exc_info=True)
+                return
+
+    return CameraStreamingResponse(body(), frames, camera,
+                             media_type='multipart/x-mixed-replace; boundary=frame',
+                             headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 
 
 # ------------------------------------------------------------------ WebSocket
