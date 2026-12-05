@@ -38,7 +38,7 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         if "imu-config" in args:
             if "--model" in args:
                 self.catalog["revision"] = "new"
-                self.catalog["config"]["imu"] = {"source": "imu-dxl", "model": "qingmu-a1"}
+                self.catalog["config"]["imu"] = {"source": "imu-dxl", "model": args[args.index("--model") + 1]}
             return copy.deepcopy(self.catalog)
         return copy.deepcopy(self.status)
 
@@ -90,6 +90,17 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call[:3], ("robotctl", "--robot-socket", str(self.cfg.robotd_socket)))
         self.assertIn("--expected", call)
         self.assertFalse(any(c[0] == "systemctl" for c in self.calls))
+
+    async def test_b1_supported_catalog_saves_and_applies_shared_bus_model(self):
+        self.catalog["models"][1].update(supported=True, compatible=True, calibration_supported=True)
+        result = await self.bridge.select("qingmu-b1", "old")
+        self.assertTrue(result["saved"])
+        self.assertEqual(self.catalog["config"]["imu"]["model"], "qingmu-b1")
+        with patch("zeluxd.robotd_imu.RESTART_CONFIRM_TIMEOUT", 0.01), \
+                patch("zeluxd.robotd_imu.RESTART_POLL_INTERVAL", 0.001):
+            result = await self.bridge.restart("new", True, True)
+        self.assertTrue(result["applied"])
+        self.assertTrue(any("imu-restart" in c for c in self.calls))
 
     async def test_unverified_and_unknown_models_never_reach_writer(self):
         for model in ["qingmu-b1", "bad", None]:
