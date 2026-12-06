@@ -12,6 +12,7 @@ import tempfile
 import time
 
 from .base import BaseModule
+from . import hat_speaker
 from ..errors import ZeluxError
 
 
@@ -219,12 +220,16 @@ class Module(BaseModule):
                   "preview": {"request"}, "apply": {"token", "confirm"},
                   "pwm_preview": {"topology", "device_id"},
                   "pwm_apply": {"topology", "device_id", "token", "confirm"},
-                  "pwm_rollback": {"topology", "device_id", "confirm"}}
+                  "pwm_rollback": {"topology", "device_id", "confirm"},
+                  "speaker_status": set(), "speaker_volume": {"volume"},
+                  "speaker_mute": {"muted"}, "speaker_test": set()}
         if op not in fields or set(args) - (fields[op] | {"op"}):
             raise ZeluxError("无效硬件请求；不接受客户端主控型号、路径或资源覆盖", "denied")
         if "token" in args and (not isinstance(args["token"], str) or len(args["token"]) > 128):
             raise ZeluxError("无效确认令牌", "denied")
         async with hardware_lock(self.ctx):
+            if op.startswith("speaker_"):
+                return {"ok": True, "speaker": await self._speaker(op, args)}
             if op in ("status", "catalog"):
                 self.cached = await self.status()
                 return {"ok": True, "hardware": self.cached}
@@ -283,6 +288,29 @@ class Module(BaseModule):
                 self.cached = await self.status()
                 return {"ok": True, "hardware": self.cached}
             raise ZeluxError("不支持的硬件操作", "unsupported")
+
+    async def _speaker(self, op, args):
+        catalog = load_catalog(self.config)
+        board = catalog.detect_board(self.boards, self.root)
+        stored = self._stored()
+        hats = stored.get("hats", [])
+        profiles = catalog.hat_catalog(self.hats)
+        profile = next((item for item in profiles if item["id"] == "elec-rpi-robot-hat-d1"), {})
+        if getattr(self.config, "mode", None) == "sim" or board["id"] != "orangepi-zero3w":
+            reason = "扬声器运行时目前仅接入 Orange Pi Zero 3W 真机"
+        elif board["state"] not in ("recognized", "acceptance_pending"):
+            reason = board["reason"]
+        elif len(hats) != 1 or hats[0].get("profile_id") != profile.get("id") or not profile.get("speaker"):
+            reason = "请先使用带板载扬声器档案的 D1 HAT"
+        elif hats[0].get("upstream") != {"board_header": "main-40pin", "wiring": "standard"}:
+            reason = "扬声器仅支持 D1 标准插接"
+        elif stored.get("board_fingerprint") != board["fingerprint"]:
+            reason = "主控身份或档案已变化，请重新应用 HAT 拓扑"
+        else:
+            return await hat_speaker.command(op, args)
+        if op == "speaker_status":
+            return {"available": False, "reason": reason}
+        raise ZeluxError(reason, "not_ready")
 
     async def _apply(self, plan):
         catalog = load_catalog(self.config)
