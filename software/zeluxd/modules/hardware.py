@@ -62,12 +62,15 @@ class Module(BaseModule):
         self.boards = Path(getattr(self.config, "board_profiles", "/usr/share/zelux/boards" if Path("/usr/share/zelux/boards").exists() else source / "boards"))
         self.hats = Path(getattr(self.config, "hat_profiles", "/usr/share/zelux/hats" if Path("/usr/share/zelux/hats").exists() else source / "hats"))
         self.tokens = {}
+        self.speaker_notification_error = None
         self.cached = {"board": {"state": "identity_unavailable", "name": "正在检测主控", "id": None,
                                  "status": "unknown", "compatible": [], "fingerprint": ""}}
 
     async def start(self):
         try:
             self.cached = await self.status()
+            if self.path.exists() and getattr(self.config, "mode", None) != "sim":
+                self.speaker_notification_error = hat_speaker.notify_deployment(self.root)
         except Exception as exc:
             self.cached = {"board": {"state": "identity_unavailable", "name": "无法检测主控", "id": None,
                                      "status": "unknown", "compatible": [], "fingerprint": "", "reason": str(exc)}}
@@ -136,10 +139,13 @@ class Module(BaseModule):
             raise ZeluxError(str(exc), "invalid_topology") from None
         if status["pending_operation"]:
             raise ZeluxError("前次操作结果尚未确认，请先只读核对/协调", "outcome_unknown")
-        inventory = (await self._driver().refresh()).get("inventory", {})
+        inventory, pins = {}, []
+        if resolved or status["topology"]["bindings"]:
+            driver = self._driver()
+            inventory = (await driver.refresh()).get("inventory", {})
+            setup = (await driver.pwm_setup("status")).get("pwm_setup", {})
+            pins = setup.get("mapped_pins", [])
         instances = inventory.get("instances", [])
-        setup = (await self._driver().pwm_setup("status")).get("pwm_setup", {})
-        pins = setup.get("mapped_pins", [])
         actions = []
         requested_ids = {r["device_id"] for r in resolved}
         for old in status["topology"]["bindings"]:
@@ -222,7 +228,7 @@ class Module(BaseModule):
                   "pwm_apply": {"topology", "device_id", "token", "confirm"},
                   "pwm_rollback": {"topology", "device_id", "confirm"},
                   "speaker_status": set(), "speaker_volume": {"volume"},
-                  "speaker_mute": {"muted"}, "speaker_test": set()}
+                  "speaker_mute": {"muted"}, "speaker_test": set(), "speaker_retry": set()}
         if op not in fields or set(args) - (fields[op] | {"op"}):
             raise ZeluxError("无效硬件请求；不接受客户端主控型号、路径或资源覆盖", "denied")
         if "token" in args and (not isinstance(args["token"], str) or len(args["token"]) > 128):
@@ -307,6 +313,18 @@ class Module(BaseModule):
         elif stored.get("board_fingerprint") != board["fingerprint"]:
             reason = "主控身份或档案已变化，请重新应用 HAT 拓扑"
         else:
+            state = hat_speaker.deployment_status(self.root, board["fingerprint"], self.speaker_notification_error)
+            if op == "speaker_retry":
+                if not state or state["deployment"] != "error":
+                    raise ZeluxError("当前没有需要重试的扬声器部署", "not_ready")
+                self.speaker_notification_error = hat_speaker.notify_deployment(self.root)
+                if self.speaker_notification_error:
+                    raise ZeluxError(self.speaker_notification_error, "unavailable")
+                return hat_speaker.unavailable_deployment("queued")
+            if state:
+                if op == "speaker_status":
+                    return state
+                raise ZeluxError(state["reason"], "not_ready")
             return await hat_speaker.command(op, args)
         if op == "speaker_status":
             return {"available": False, "reason": reason}
@@ -353,3 +371,5 @@ class Module(BaseModule):
                     pass
             raise
         pending.unlink()
+        if getattr(self.config, "mode", None) != "sim":
+            self.speaker_notification_error = hat_speaker.notify_deployment(self.root)

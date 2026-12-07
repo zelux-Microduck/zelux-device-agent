@@ -83,7 +83,7 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         preview = await self.preview(request)
         return await self.module.cmd("apply", {"token": preview["token"], "confirm": True})
 
-    async def test_speaker_requires_applied_d1_and_same_board(self):
+    def install_speaker_profile(self):
         # The pinned CI image predates speaker support. Use a local D1 speaker profile.
         self.module.hats = self.root / "hats"
         profile_path = self.module.hats / "elec-rpi-robot-hat-d1.json"
@@ -94,6 +94,9 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
                        "i2s": {"bclk": 12, "wclk": 35, "host_out": 40, "host_in": 38},
                    }}
         atomic_json(profile_path, profile)
+
+    async def test_speaker_requires_applied_d1_and_same_board(self):
+        self.install_speaker_profile()
         request = {"topology": {**self.topology, "bindings": []}}
         with patch.object(hat_speaker, "command", new_callable=AsyncMock) as command:
             result = await self.module.cmd("speaker_status", {})
@@ -110,6 +113,57 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(ZeluxError, "主控身份或档案已变化"):
                 await self.module.cmd("speaker_test", {})
             self.assertEqual(command.await_count, 1)
+
+    async def test_applied_hat_notifies_deployment_and_reads_boot_status(self):
+        self.install_speaker_profile()
+        self.ctx.hal.fan = None
+        runtime = self.root / "run/zelux-hat-audio"
+        runtime.mkdir(parents=True)
+        trigger = runtime / "request"
+        trigger.touch()
+        unit = self.root / "etc/systemd/system/zelux-hat-audio.path"
+        unit.parent.mkdir(parents=True)
+        unit.touch()
+        topology = {"topology": {**self.topology, "bindings": []}}
+        await self.preview(topology)
+        await self.module.cmd("save_draft", {"request": topology})
+        self.assertEqual(trigger.read_bytes(), b"")
+        await self.commit(topology)
+        self.assertEqual(trigger.read_bytes(), b"1")
+        fingerprint = self.module._stored()["board_fingerprint"]
+        with patch.object(hat_speaker, "command", new_callable=AsyncMock) as mixer:
+            status = await self.module.cmd("speaker_status", {})
+            self.assertEqual(status["speaker"]["deployment"], "queued")
+            for phase in ("preparing", "reboot_required", "error"):
+                atomic_json(runtime / "status.json", {"state": phase, "board_fingerprint": fingerprint,
+                                                      "detail": "matching headers missing"})
+                state = (await self.module.cmd("speaker_status", {}))["speaker"]
+                self.assertEqual(state["deployment"], phase)
+                self.assertFalse(state["available"])
+                with self.assertRaises(ZeluxError):
+                    await self.module.cmd("speaker_test", {})
+            self.assertIn("matching headers missing", state["reason"])
+            original = self.module.path.read_bytes()
+            trigger.write_bytes(b"")
+            retry = await self.module.cmd("speaker_retry", {})
+            self.assertEqual(retry["speaker"]["deployment"], "queued")
+            self.assertEqual(trigger.read_bytes(), b"1")
+            self.assertEqual(self.module.path.read_bytes(), original)
+            atomic_json(runtime / "status.json", {"state": "ready", "board_fingerprint": "another-board"})
+            self.assertEqual((await self.module.cmd("speaker_status", {}))["speaker"]["deployment"], "queued")
+            with self.assertRaises(ZeluxError):
+                await self.module.cmd("speaker_retry", {})
+            mixer.assert_not_called()
+            atomic_json(runtime / "status.json", {"state": "ready", "board_fingerprint": fingerprint})
+            mixer.return_value = {"available": True}
+            self.assertTrue((await self.module.cmd("speaker_status", {}))["speaker"]["available"])
+            mixer.assert_awaited_once_with("speaker_status", {})
+
+        trigger.write_bytes(b"")
+        await self.commit({"topology": {**self.topology, "hats": [], "bindings": []}})
+        self.assertEqual(trigger.read_bytes(), b"1")
+        with self.assertRaises(ZeluxError):
+            await self.module.cmd("speaker_retry", {})
 
     async def test_applied_legacy_d1_without_speaker_rejects_audio(self):
         self.module.hats = self.root / "hats"
