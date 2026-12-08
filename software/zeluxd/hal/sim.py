@@ -28,6 +28,13 @@ class SimHal(Hal):
         self.pos = {sid: float(CENTER) for sid in JOINT_IDS}
         self.goal = {sid: float(CENTER) for sid in JOINT_IDS}
         self.torque = {sid: False for sid in JOINT_IDS}
+        self.offset = {sid: 0 for sid in JOINT_IDS}
+        try:
+            from zelux_drivers.radxa.servo import simulation_center_profile
+            self.maintenance = simulation_center_profile()
+        except ImportError:
+            self.maintenance = {"schema": "zelux.servo-maintenance/v1", "available": False, "joints": [],
+                                "capabilities": {}, "reason": "模拟中位维护需要独立舵机驱动包"}
         self.temp = {sid: 32.0 + rnd.random() * 4 for sid in JOINT_IDS}
         self.volt = {sid: 7.9 for sid in JOINT_IDS}
         self.bus_taken = False
@@ -85,7 +92,43 @@ class SimHal(Hal):
         return {"id": sid, "pos": int(self.pos[sid]), "goal": int(self.goal[sid]),
                 "load": round(abs(self.goal[sid] - self.pos[sid]) * 0.4, 1),
                 "volt": round(self.volt[sid], 2), "temp": round(self.temp[sid], 1),
-                "torque": self.torque[sid], "offset": 0, "speed": 0}
+                "torque": self.torque[sid], "offset": self.offset[sid], "speed": 0}
+
+    async def center_profile(self) -> dict:
+        if not self.bus_taken:
+            raise ValueError("模拟舵机维护会话未接管")
+        return self.maintenance
+
+    async def center_backup(self, ids, expected=None):
+        from zelux_drivers.radxa.servo import simulation_center_preview
+        await self.center_profile()
+        return {sid: simulation_center_preview(sid, await self.servo_read(sid), expected[sid] if expected else None)
+                for sid in ids}
+
+    async def center_servos(self, ids, target, backup):
+        if target != self.maintenance["target"] or backup != await self.center_backup(ids, expected=backup):
+            raise ValueError("模拟舵机预览已变化")
+        results = {}
+        for sid in ids:
+            row = backup[sid]
+            self.offset[sid] = row["planned_offset"]
+            self.pos[sid] = self.goal[sid] = target
+            results[sid] = {"offset_before": row["offset"], "offset_after": self.offset[sid]}
+        return {"results": results}
+
+    async def restore_center_backup(self, backup):
+        await self.center_profile()
+        targets = {}
+        for key, row in backup.items():
+            sid, offset = int(key), row["offset"]
+            if (sid not in self.offset or self.torque[sid] or type(offset) is not int
+                    or not self.maintenance["offset_min"] <= offset <= self.maintenance["offset_max"]):
+                raise ValueError("模拟舵机偏移不可恢复")
+            targets[sid] = offset
+        for sid, offset in targets.items():
+            self.pos[sid] = self.goal[sid] = (self.pos[sid] + self.offset[sid] - offset) % 4096
+            self.offset[sid] = offset
+        return {"restored": list(targets)}
 
     async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
                           confirmed: bool = False) -> None:
@@ -142,7 +185,7 @@ class SimHal(Hal):
 
     # ---------------- 传感器 ----------------
     def snapshot_servos(self) -> dict:
-        return self._cache_servos
+        return {**self._cache_servos, "maintenance": self.maintenance if self.bus_taken else {}}
 
     def snapshot_imu(self) -> dict:
         return self._cache_imu

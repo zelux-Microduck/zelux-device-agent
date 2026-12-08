@@ -17,7 +17,7 @@ class ServoDirectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_requests_never_connect(self):
         for args in ({"action": "other"}, {"action": "save"},
                      {"action": "save", "confirmed": True, "expected": [True] * 15},
-                     {"action": "save", "confirmed": True, "expected": [1] * 15, "id": 99, "direction": -1},
+                     {"action": "save", "confirmed": True, "expected": [1] * 15, "id": 254, "direction": -1},
                      {"action": "save", "confirmed": True, "expected": [1] * 15, "id": 30, "direction": True}):
             with patch("asyncio.open_unix_connection", new_callable=AsyncMock, create=True) as connect:
                 with self.assertRaises(ZeluxError):

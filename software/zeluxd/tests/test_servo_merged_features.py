@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch, AsyncMock
 
 from zeluxd.hal.radxa_servo import RadxaServo
+from zelux_drivers.errors import DriverHardwareError
+from zelux_drivers.radxa.servo import simulation_center_profile, simulation_center_preview
 from zeluxd.modules.servos import Module, pose_ticks
 from zeluxd.hal.base import JOINT_IDS
 from zeluxd.errors import ZeluxError
@@ -15,11 +17,17 @@ from zeluxd.errors import ZeluxError
 
 class MergedServoTests(unittest.IsolatedAsyncioTestCase):
     driver = RadxaServo
-    driver_error = ZeluxError
+    driver_error = DriverHardwareError
+
+    def preview_row(self, sid, pos, offset=0):
+        return simulation_center_preview(sid, {"pos": pos, "offset": offset, "torque": False,
+            "mode": 4, "phase": 52, "min_angle": 0, "max_angle": 4095, "identity": [3, 46, 0, 10, 31]})
 
     def make(self):
         with patch.dict(os.environ, {"ZELUX_SERVO_SIM": "0"}):
             driver = self.driver(SimpleNamespace(config=SimpleNamespace(), log=logging.getLogger("merge")))
+        driver._maintenance = {**simulation_center_profile(), "profile_id": "feetech-hd1910"}
+        driver._read_profile = lambda: driver._maintenance
         driver._taken = True
         driver._session_id = "owner-token"
         return driver
@@ -69,17 +77,17 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
             return {"offset_before": old, "offset_after": new}
         driver._offset_compare_set = cas
         with self.assertRaises(self.driver_error):
-            await driver.center_servos([20, 21], backup={20: {"pos": 2050, "offset": 0}, 21: {"pos": 2049, "offset": 0}})
+            await driver.center_servos([20, 21], backup={sid: self.preview_row(sid, pos) for sid, pos in ((20,2050), (21,2049))})
         self.assertEqual(calls, [(20, 0, 2, 2050), (21, 0, 1, 2049), (20, 2, 0, None)])
 
     async def test_center_uses_subtracted_offset_and_validates_full_batch(self):
         driver = self.make()
         driver._offset_compare_set = AsyncMock(return_value={"offset_after": 125})
-        await driver.center_servos([20], backup={20: {"pos": 2173, "offset": 0}})
+        await driver.center_servos([20], backup={20: self.preview_row(20,2173)})
         driver._offset_compare_set.assert_awaited_once_with(20, 0, 125, 2173)
         driver._offset_compare_set.reset_mock()
-        with self.assertRaises(ValueError):
-            await driver.center_servos([20, 21], backup={20: {"pos": 2173, "offset": 0}, 21: {"pos": 0, "offset": 0}})
+        with self.assertRaises(self.driver_error):
+            await driver.center_servos([20, 21], backup={20: self.preview_row(20,2173), 21: {"pos": 0, "offset": 0}})
         driver._offset_compare_set.assert_not_awaited()
 
     async def test_restore_stays_limp_and_does_not_enable_torque(self):
@@ -134,7 +142,7 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_restore_checks_entire_batch_before_writing(self):
         driver = self.make()
-        driver.servo_read = AsyncMock(side_effect=[{"torque": False, "offset": 10}, self.driver_error("invalid offset", "hardware")])
+        driver.servo_read = AsyncMock(side_effect=[{"torque": False, "offset": 10}, self.driver_error("invalid offset")])
         driver._offset_compare_set = AsyncMock()
         with self.assertRaises(self.driver_error):
             await driver.restore_center_backup({"20": {"offset": 0}, "21": {"offset": 0}})
@@ -177,7 +185,7 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_center_failure_preserves_persistent_backup(self):
         driver = self.make()
-        driver.center_backup = AsyncMock(return_value={20: {"pos": 2050, "offset": 0, "torque": False}})
+        driver.center_backup = AsyncMock(return_value={20: self.preview_row(20,2050)})
         driver.center_servos = AsyncMock(side_effect=ZeluxError("write failure", "hardware"))
         with tempfile.TemporaryDirectory() as state_dir:
             module = Module(SimpleNamespace(hal=driver, config=SimpleNamespace(state_dir=state_dir), state={}, hub=SimpleNamespace()))
@@ -204,20 +212,20 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
         driver = self.make()
         positions = {11: 4136, 12: 4164, 13: 4210, 23: 32862, 31: 4198}
         single_turn = {11: 40, 12: 68, 13: 114, 23: 4002, 31: 102}
-        setup = bytearray(32)
-        setup[2:4] = (4095).to_bytes(2, "little")
-        setup[18-9], setup[33-9] = 52, 4
+        enabled = True
         writes = []
         def command(op, **params):
             if op == "set_offset":
                 writes.append((params["servo_id"], params["expected_position"], params["offset"]))
                 self.assertTrue(params["confirmed"])
-                return {"data": json.dumps({"offset_after": params["offset"]}).encode()}
-            self.assertEqual(op, "read_register")
-            data = {56: positions[params["servo_id"]].to_bytes(2, "little"), 9: setup,
-                    0: [3, 46, 0, 10, 31]}[params["address"]]
-            self.assertEqual(params["length"], len(data))
-            return {"data": data}
+                payload = {"offset_before": params["expected_offset"], "offset_after": params["offset"]}
+            else:
+                self.assertEqual(op, "center_preview")
+                sid = params["servo_id"]
+                if not enabled:
+                    raise DriverHardwareError(f"{sid} 号设备反馈无效 {positions[sid]}")
+                payload = self.preview_row(sid, positions[sid])
+            return {"data": json.dumps(payload).encode()}
         driver._servo_command_sync = command
         with tempfile.TemporaryDirectory() as state_dir:
             module = self.center_module(driver, state_dir)
@@ -228,26 +236,120 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["raw_pos"], positions[row["id"]])
                 self.assertEqual(row["diff_deg"], round((2048-row["pos"])*360/4096, 1))
             self.assertEqual(writes, [])
-            setup[18-9] = 0   # Configuration changes after preview. Forged client metadata cannot override it.
+            enabled = False   # Configuration changes after preview. Forged client metadata cannot override it.
             for op in ("center_plan", "center"):
                 with self.subTest(op=op), self.assertRaises((ZeluxError, self.driver_error)) as error:
                     await module.cmd(op, {**request, "confirm": True, "phase": 52, "raw_pos": 2048})
                 for sid, pos in positions.items():
-                    self.assertIn(f"{sid} 号寄存器 56 原始值 {pos}（0x{pos:04X}）", str(error.exception))
-                self.assertIn("解码位置 -94", str(error.exception))
+                    self.assertIn(f"{sid} 号设备反馈无效 {pos}", str(error.exception))
                 self.assertFalse(module.center_backup_path.exists())
                 self.assertEqual(writes, [])
-            setup[18-9] = 52
+            enabled = True
             await module.cmd("center", {**request, "confirm": True})
             self.assertEqual(writes, [(sid, raw, single_turn[sid]-2048) for sid, raw in positions.items()])
             backup = json.loads(module.center_backup_path.read_text())["backup"]["23"]
-            self.assertEqual((backup["pos"], backup["phase"], backup["identity"]), (32862, 52, [3,46,0,10,31]))
+            self.assertEqual((backup["raw_pos"], backup["pos"], backup["planned_offset"]), (32862, 4002, 1954))
+
+    async def test_device_plan_and_session_guards_for_custom_joints(self):
+        driver = self.make()
+        profile = {**driver._maintenance, "profile_id": "example-servo", "layout_id": None,
+                   "target": 100, "ticks_per_turn": 800, "position_min": 0, "position_max": 799,
+                   "joints": [{"id": 71, "name": "pan"}, {"id": 82, "name": "tilt"}]}
+        driver._maintenance = profile
+        observed = {71: 350, 82: 410}
+        offsets = {71: 4, 82: 5}
+        calls = []
+        def command(op, **params):
+            sid = params["servo_id"]
+            calls.append((op, params.copy()))
+            if op == "center_preview":
+                approved = params.get("expected_position", observed[sid])
+                if "expected_offset" in params and (
+                        params["expected_offset"] != offsets[sid] or abs(approved - observed[sid]) > 2):
+                    raise DriverHardwareError("stale device preview")
+                # The device owns both scales and calculations; this deliberately
+                # differs from HD-1910 so accidentally reusing the old rules fails.
+                data = {"id": sid, "raw_pos": approved, "pos": approved % 800, "target": 100,
+                        "offset": offsets[sid], "planned_offset": -17, "torque": False, "diff_deg": 7.0,
+                        "diagnostic_sequence": len(calls)}
+            else:
+                self.assertEqual(op, "set_offset")
+                data = {"offset_before": offsets[sid], "offset_after": params["offset"]}
+            return {"data": list(json.dumps(data).encode())}
+        driver._servo_command_sync = command
+        with tempfile.TemporaryDirectory() as directory:
+            module = self.center_module(driver, directory)
+            self.assertEqual(module.state()["servos"]["maintenance"], profile)
+            plan = await module.cmd("center_plan", {})
+            self.assertEqual([r["name"] for r in plan["rows"]], ["pan", "tilt"])
+            self.assertEqual((plan["target"], plan["unit"]), (100, "ticks"))
+            async def confirm(plan, **fields):
+                return await module.cmd("center", {"confirm": True, "plan_id": plan["plan_id"], **fields})
+            for fields in ({"ids": [82, 71]}, {"ids": [71]}, {"ids": [71, 71, 82]}):
+                plan = await module.cmd("center_plan", {})
+                with self.assertRaises(ZeluxError):
+                    await confirm(plan, **fields)
+            plan = await module.cmd("center_plan", {})
+            module._session = {"since": 1}
+            with self.assertRaisesRegex(ZeluxError, "预览已失效"):
+                await confirm(plan)
+            plan = await module.cmd("center_plan", {})
+            observed[82] += 800
+            with self.assertRaisesRegex(DriverHardwareError, "stale"):
+                await confirm(plan)
+            observed[82] -= 800
+            plan = await module.cmd("center_plan", {})
+            offsets[82] += 1
+            with self.assertRaisesRegex(DriverHardwareError, "stale"):
+                await confirm(plan)
+            self.assertFalse(module.center_backup_path.exists())
+            self.assertFalse(any(op == "set_offset" for op, _ in calls))
+            plan = await module.cmd("center_plan", {})
+            observed[71] += 1
+            calls.clear()
+            await confirm(plan, raw_pos=0, planned_offset=0)
+            self.assertEqual([op for op, _ in calls], ["center_preview"] * 2 + ["set_offset"] * 2)
+            self.assertEqual([params["expected_position"] for _, params in calls], [350, 410, 350, 410])
+            self.assertEqual([params["offset"] for _, params in calls[-2:]], [-17, -17])
+            with self.assertRaisesRegex(ZeluxError, "预览已失效"):
+                await confirm(plan)
+            driver._maintenance = {**profile, "profile_id": "different-hardware"}
+            with self.assertRaisesRegex(ZeluxError, "备份与当前设备"):
+                await module.cmd("center_undo", {"confirm": True})
+            self.assertTrue(module.center_backup_path.exists())
+
+    async def test_device_capabilities_and_register_map_are_enforced_before_mutation(self):
+        driver = self.make()
+        driver.servo_goal = AsyncMock()
+        driver.servo_write = AsyncMock()
+        with tempfile.TemporaryDirectory() as directory:
+            module = self.center_module(driver, directory)
+            driver._maintenance["capabilities"]["goal"] = False
+            with self.assertRaisesRegex(ZeluxError, "没有开放"):
+                await module.cmd("goal", {"id": 20, "pos": 2100})
+            driver.servo_goal.assert_not_awaited()
+            driver._maintenance["register_map"] = "different-register-map"
+            with self.assertRaisesRegex(ZeluxError, "兼容的寄存器表"):
+                await module.cmd("write", {"id": 20, "reg": 31, "value": 0, "eeprom": True, "confirm": True})
+            driver.servo_write.assert_not_awaited()
+
+    async def test_unknown_device_cannot_restore_legacy_journal(self):
+        driver = self.make()
+        driver._maintenance["profile_id"] = "some-other-servo"
+        driver.restore_center_backup = AsyncMock()
+        with tempfile.TemporaryDirectory() as directory:
+            module = self.center_module(driver, directory)
+            module.center_backup_path.write_text(json.dumps({"backup": {"20": {"offset": 3}}}))
+            with self.assertRaisesRegex(ZeluxError, "旧版中位备份"):
+                await module.cmd("center_undo", {"confirm": True})
+            driver.restore_center_backup.assert_not_awaited()
+            self.assertTrue(module.center_backup_path.exists())
 
     async def test_legacy_preflight_failure_archived_only_after_live_offset_checks(self):
         driver = self.make()
         samples = {20: {"pos": 2050, "offset": 0, "torque": False},
                    21: {"pos": 4150, "offset": -7, "torque": False}}
-        driver._read_center_sample = lambda sid: dict(samples[sid])
+        driver._read_center_sample = lambda sid: self.preview_row(sid, samples[sid]["pos"], samples[sid]["offset"])
         driver.servo_read = AsyncMock(side_effect=lambda sid: dict(samples[sid]))
         driver._offset_compare_set = AsyncMock(return_value={"offset_after": 2})
         record = {"status": "failed", "ids": [20, 21], "ts": 1234.5, "target": 2048, "results": {},
@@ -296,8 +398,8 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_successive_centers_keep_first_backup(self):
         driver = self.make()
-        driver.center_backup = AsyncMock(side_effect=[{20: {"pos": 2050, "offset": 0, "torque": False}},
-            {20: {"pos": 2049, "offset": -2, "torque": False}}])
+        driver.center_backup = AsyncMock(side_effect=[{20: self.preview_row(20,2050)},
+            {20: self.preview_row(20,2049,-2)}])
         driver.center_servos = AsyncMock(side_effect=[{"results": {20: {"offset_after": -2}}}, {"results": {20: {"offset_after": -3}}}])
         with tempfile.TemporaryDirectory() as state_dir:
             module = Module(SimpleNamespace(hal=driver, config=SimpleNamespace(state_dir=state_dir), state={},
@@ -323,14 +425,6 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(a + b == 4096 for a, b in zip(forward, reverse)))
 
 
-try:
+def test_compatibility_name_is_the_packaged_driver():
     from zelux_drivers.radxa.servo import RadxaServo as PackagedServo
-except ImportError:
-    PackagedServo = None
-
-
-@unittest.skipIf(PackagedServo is None, "independent package not installed")
-class PackagedMergedServoTests(MergedServoTests):
-    driver = PackagedServo
-    if PackagedServo is not None:
-        from zelux_drivers.errors import DriverHardwareError as driver_error
+    assert PackagedServo is RadxaServo

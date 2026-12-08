@@ -19,12 +19,12 @@ import csv
 import io
 import json
 import math
+import secrets
 import time
 from pathlib import Path
 
 from ..errors import ZeluxError, denied, hardware, unsupported
 from ..hal.base import JOINT_IDS, JOINT_NAMES
-from ..hal.radxa_servo import center_position, plan_center_offsets
 from ..servo_mapping import mirror_leg_id
 from .base import BaseModule
 
@@ -137,6 +137,7 @@ class Module(BaseModule):
         self._draft.setdefault("items", {})
         self._draft.setdefault("writes", [])
         self._session: dict | None = None
+        self._center_ticket = None
         self._calib: dict = _load_json(self.calib_path, {})
         if self._calib:
             self.ctx.state["servo_calibrated"] = True
@@ -174,9 +175,13 @@ class Module(BaseModule):
         snap.setdefault("items", [])
         snap.setdefault("bus", "shared")
         part = getattr(self.hal, "servo", self.hal)
+        maintenance = snap.get("maintenance") or {
+            "schema": "zelux.servo-maintenance/v1", "available": False, "joints": [], "capabilities": {},
+            "reason": "当前驱动未提供维护配置，请更新驱动和 robotd" if self._session else "请先接管舵机总线"}
+        snap["maintenance"] = maintenance
         snap["capabilities"] = {
             "single_goal": callable(getattr(part, "servo_goal", None)),
-            "center": all(callable(getattr(part, name, None)) for name in ("center_backup", "center_servos", "restore_center_backup")),
+            "center": maintenance.get("available") is True and maintenance.get("capabilities", {}).get("center") is True,
         }
         snap["draft"] = self._draft_summary()
         saved_items = self._calib.get("items") or {}
@@ -186,11 +191,12 @@ class Module(BaseModule):
                 saved_ids.add(int(sid))
             except (TypeError, ValueError):
                 continue
-        saved_count = len(saved_ids.intersection(JOINT_IDS))
+        ids = self._joint_names()
+        saved_count = len(saved_ids.intersection(ids))
         snap["calibration"] = {
             "saved_servos": saved_count,
-            "total_servos": len(JOINT_IDS),
-            "complete": saved_count == len(JOINT_IDS),
+            "total_servos": len(ids),
+            "complete": bool(ids) and saved_count == len(ids),
         }
         return {"servos": snap, "servo_session": self._session_view()}
 
@@ -205,7 +211,7 @@ class Module(BaseModule):
             "took_ms": self._session.get("took_ms"),
             "online": online,
             "holding": sum(1 for i in items if i.get("torque")),
-            "unknown": max(0, len(JOINT_IDS) - int(online or 0)),
+            "unknown": max(0, len(self._joint_names()) - int(online or 0)),
             "missing": self._session.get("missing", []),
             "draft_dirty": self._dirty_count() > 0,
         }
@@ -229,6 +235,23 @@ class Module(BaseModule):
     # ---------------- 命令入口 ----------------
     async def cmd(self, op: str, args: dict) -> dict:
         args = args or {}
+        # A v1 device explicitly authorizes each operation. Older daemons still
+        # perform their existing checks for operations that preceded profiles.
+        needed = {"goal": ("goal",), "stop": ("goal",), "pose": ("goal", "torque"),
+                  "read": ("read",), "write": ("registers",), "trim": ("registers",),
+                  "export_regs": ("read",), "undo": ("registers",), "commit_draft": ("registers",)}.get(op, ())
+        if op == "torque" and args.get("on", True):
+            needed = ("torque",)
+        if op == "direction" and args.get("action", "status") != "status":
+            needed = ("software_direction",)
+        if needed:
+            profile = (self.hal.snapshot_servos() or {}).get("maintenance") or {}
+            capabilities = profile.get("capabilities") or {}
+            if any(cap in capabilities and capabilities[cap] is not True for cap in needed):
+                raise unsupported(f"当前设备没有开放操作 {op}")
+            if ("registers" in needed and profile.get("available") is True
+                    and profile.get("register_map") != "feetech-sts-hd1910/v1"):
+                raise unsupported("此寄存器编辑器需要设备声明兼容的寄存器表")
         if op == "bus":
             return await self._bus(args)
         if op == "direction":
@@ -365,12 +388,12 @@ class Module(BaseModule):
             if args.get("confirmed") is not True:
                 raise denied("请确认软件方向变更；不会写入舵机相位寄存器")
             expected = args.get("expected")
-            if not isinstance(expected, list) or len(expected) != 15 or any(type(d) is not int or d not in (-1, 1) for d in expected):
+            if not isinstance(expected, list) or not 1 <= len(expected) <= 254 or any(type(d) is not int or d not in (-1, 1) for d in expected):
                 raise denied("方向配置已过期或无效，请重新读取")
             params.update(expected=expected, confirmed=True)
         if action == "save":
             sid, direction = args.get("id"), args.get("direction")
-            if type(sid) is not int or sid not in JOINT_IDS or type(direction) is not int or direction not in (-1, 1):
+            if type(sid) is not int or not 0 <= sid < 254 or type(direction) is not int or direction not in (-1, 1):
                 raise denied("请选择有效舵机 ID 和软件方向 +1/-1")
             params.update(servo_id=sid, direction=direction)
         if action == "mirror_legs":
@@ -412,6 +435,7 @@ class Module(BaseModule):
     async def _bus(self, args: dict) -> dict:
         sub = str(args.get("op", "status"))
         if sub == "take":
+            self._center_ticket = None
             t0 = time.monotonic()
             res = await self.hal.servo_take(supported=args.get("supported") is True)
             res = res if isinstance(res, dict) else {}
@@ -427,12 +451,13 @@ class Module(BaseModule):
             self._session = {"since": time.time(), "took_ms": took, "online": online,
                              "missing": list(res.get("missing") or [])}
             self.ctx.hub.posture = "servo_session"
-            self.log_event(f"已接管舵机总线：{online}/15 在线"
+            self.log_event(f"已接管舵机总线：{online}/{len(self._joint_names())} 在线"
                            + (f"，缺 {self._session['missing']}" if self._session["missing"] else ""))
             return {"ok": True, "session": self._session_view(), "took_ms": took,
                     "online": online, "missing": self._session["missing"],
                     "note": "会话会一直保持，离开页面也不交还"}
         if sub == "release":
+            self._center_ticket = None
             await self.hal.servo_release()
             self._session = None
             self.ctx.hub.posture = "holding"
@@ -454,6 +479,21 @@ class Module(BaseModule):
         if not self._session:
             raise hardware("还没接管舵机总线：先在页面上点「开始调舵机」")
 
+    def _joint_names(self):
+        profile = (self.hal.snapshot_servos() or {}).get("maintenance") or {}
+        if profile.get("joints"):
+            return {joint["id"]: joint["name"] for joint in profile["joints"]}
+        return dict(zip(JOINT_IDS, JOINT_NAMES))
+
+    async def _maintenance_profile(self, capability):
+        get_profile = getattr(self.hal, "center_profile", None)
+        if not callable(get_profile):
+            raise unsupported("设备缺少舵机维护配置，请更新设备驱动和 robotd")
+        profile = await get_profile()
+        if profile.get("available") is not True or profile.get("capabilities", {}).get(capability) is not True:
+            raise unsupported(f"当前设备未提供舵机维护能力 {capability}")
+        return profile
+
     # ---------------- 单颗读写 ----------------
     async def _read(self, args: dict) -> dict:
         self._need_session()
@@ -461,7 +501,7 @@ class Module(BaseModule):
         rec = await self.hal.servo_read(sid)
         draft = self._draft["items"].get(str(sid)) or {}
         return {"servo": {**rec, "draft": draft,
-                          "name": JOINT_NAMES[JOINT_IDS.index(sid)] if sid in JOINT_IDS else None}}
+                          "name": self._joint_names().get(sid)}}
 
     async def _write(self, args: dict) -> dict:
         self._need_session()
@@ -490,8 +530,8 @@ class Module(BaseModule):
             sid = int(args["id"])
         except (KeyError, TypeError, ValueError):
             raise ZeluxError("要指名是哪一颗舵机（id）", "denied") from None
-        if sid not in JOINT_IDS:
-            raise ZeluxError(f"{sid} 不是这台鸭子的关节（只有 {JOINT_IDS}）", "denied")
+        if type(args.get("id")) not in (str, int) or sid not in self._joint_names():
+            raise denied(f"{sid} 不在设备当前维护关节中")
         return sid
 
     # ---------------- 滑块目标 / 0 位微调 ----------------
@@ -502,8 +542,9 @@ class Module(BaseModule):
             pos = int(args["pos"])
         except (KeyError, TypeError, ValueError):
             raise denied("拖动目标需要整数 pos（0–4095）") from None
-        if not 0 <= pos <= 4095:
-            raise denied("拖动目标 pos 必须在 0–4095")
+        profile = (self.hal.snapshot_servos() or {}).get("maintenance") or {}
+        if not profile.get("position_min", 0) <= pos <= profile.get("position_max", 4095):
+            raise denied("拖动目标超出设备位置范围")
         setter = getattr(self.hal, "servo_goal", None)
         if setter is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "servo_goal", None)):
             raise unsupported("当前舵机驱动不支持单颗拖动")
@@ -543,10 +584,10 @@ class Module(BaseModule):
             await self.hal.servo_write(sid, R_OFFSET, ticks, True, confirmed=True)
 
     # ---------------- 中位校准 ----------------
-    def _ids(self, args: dict) -> list[int]:
+    def _ids(self, args: dict, joint_ids) -> list[int]:
         raw = args.get("ids")
         if raw is None:
-            return list(JOINT_IDS)
+            return list(joint_ids)
         if not isinstance(raw, (list, tuple)):
             raise denied("ids 必须是舵机 ID 数组")
         ids = []
@@ -555,8 +596,10 @@ class Module(BaseModule):
                 sid = int(value)
             except (TypeError, ValueError):
                 raise denied(f"舵机 ID {value!r} 不是整数") from None
-            if sid not in JOINT_IDS:
+            if type(value) not in (str, int) or sid not in joint_ids:
                 raise denied(f"{sid} 不是这台鸭子的舵机 ID")
+            if sid in ids and "plan_id" in args:
+                raise denied("确认预览时不能重复指定关节")
             if sid not in ids:
                 ids.append(sid)
         if not ids:
@@ -565,42 +608,61 @@ class Module(BaseModule):
 
     async def _center_plan(self, args: dict) -> dict:
         self._need_session()
-        ids = self._ids(args)
-        reader = getattr(self.hal, "center_backup", None)
-        samples = await reader(ids) if reader else {sid: await self.hal.servo_read(sid) for sid in ids}
-        self._preflight_center(samples)
-        rows = []
-        for sid, rec in samples.items():
-            pos = center_position(rec)
-            rows.append({"id": sid, "name": JOINT_NAMES[JOINT_IDS.index(sid)], "pos": pos, "raw_pos": rec["pos"],
-                         "target": CENTER, "offset": int(rec.get("offset", 0) or 0),
-                         "torque": bool(rec.get("torque")),
-                         "diff_deg": round((CENTER - pos) * 360 / 4096, 1)})
-        return {"ok": True, "target": CENTER, "rows": rows,
-                "warning_deg": 30, "can_undo": self.center_backup_path.exists()}
+        self._center_ticket = None
+        profile = await self._maintenance_profile("center")
+        names = {joint["id"]: joint["name"] for joint in profile["joints"]}
+        ids = self._ids(args, names)
+        samples = await self.hal.center_backup(ids)
+        if list(samples) != ids:
+            raise denied("设备未返回完整的选中关节预览")
+        plan_id = secrets.token_urlsafe(24)
+        self._center_ticket = (plan_id, self._session, profile, ids, samples)
+        rows = [{**samples[sid], "name": names[sid]} for sid in ids]
+        return {"ok": True, "target": profile["target"], "unit": profile["unit"], "rows": rows,
+                "plan_id": plan_id, "warning_deg": 30, "can_undo": self.center_backup_path.exists()}
 
     @staticmethod
-    def _preflight_center(samples):
-        try:
-            plan_center_offsets(samples)
-        except ValueError as exc:
-            raise denied(str(exc)) from exc
+    def _journal_profile(profile):
+        identity = {key: profile.get(key) for key in ("profile_id", "layout_id", "register_map", "target", "unit",
+                    "ticks_per_turn", "position_min", "position_max", "offset_min", "offset_max")}
+        identity["joints"] = [{"id": joint["id"], "name": joint["name"]} for joint in profile["joints"]]
+        return identity
+
+    def _check_journal_profile(self, record, profile):
+        if not record:
+            return
+        if "maintenance" in record:
+            if record["maintenance"] != self._journal_profile(profile):
+                raise denied("中位备份与当前设备维护配置不同，请检查备份所属设备")
+        elif (profile["profile_id"] != "feetech-hd1910" or profile.get("layout_id") != "microduck-15"
+              or {j["id"] for j in profile["joints"]} != set(JOINT_IDS)):
+            raise denied("旧版中位备份只支持原 HD-1910 Microduck 关节布局")
 
     async def _center(self, args: dict) -> dict:
         self._need_session()
         if args.get("confirm") is not True:
             raise denied("中位校准会写舵机 EEPROM；请先预览并带 confirm:true 确认")
-        ids = self._ids(args)
+        profile = await self._maintenance_profile("center")
+        ids = self._ids(args, [joint["id"] for joint in profile["joints"]])
         center = getattr(self.hal, "center_servos", None)
         backup_reader = getattr(self.hal, "center_backup", None)
         if center is None or backup_reader is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "center_servos", None)):
-            raise unsupported("当前舵机驱动不支持 HD-1910 中位校准")
+            raise unsupported("当前舵机驱动不支持中位校准")
         previous = _load_json(self.center_backup_path, {})
+        self._check_journal_profile(previous, profile)
         retry_preflight = _legacy_center_preflight_failure(previous)
         if self.center_backup_path.exists() and previous.get("status") != "complete" and not retry_preflight:
             raise denied("已有未完成中位校准备份：请先恢复，不能覆盖失败或中断的备份")
-        backup = await backup_reader(ids)
-        self._preflight_center(backup)
+        ticket, self._center_ticket = self._center_ticket, None
+        if "plan_id" in args and (not ticket or ticket[0] != args["plan_id"] or ticket[1] is not self._session
+                                  or ticket[2] != profile or ticket[3] != ids):
+            raise denied("中位预览已失效，请重新预览所选关节")
+        approved = ticket[4] if "plan_id" in args else None
+        backup = await backup_reader(ids, expected=approved) if approved is not None else await backup_reader(ids)
+        fields = ("id", "raw_pos", "pos", "target", "offset", "planned_offset", "torque")
+        if list(backup) != ids or (approved is not None and any(
+                row.get(key) != approved[sid].get(key) for sid, row in backup.items() for key in fields)):
+            raise denied("设备读数或偏移已改变，请重新预览后确认")
         if retry_preflight:
             # An earlier version journaled the samples before doing its batch
             # validation. Preserve even that journal and verify ALL original
@@ -617,12 +679,13 @@ class Module(BaseModule):
         original = dict(previous.get("backup") or {})
         for key, row in backup.items():
             original.setdefault(str(key), row)  # Preserve the first pre-calibration state for undo.
-        record = {"ts": time.time(), "target": CENTER, "ids": sorted(int(key) for key in original),
+        target = profile["target"]
+        record = {"ts": time.time(), "target": target, "maintenance": self._journal_profile(profile), "ids": sorted(int(key) for key in original),
                   "status": "prepared", "backup": original,
                   "results": dict(previous.get("results") or {})}
         _write_json(self.center_backup_path, record)
         try:
-            result = await center(ids, CENTER, backup)
+            result = await center(ids, target, backup)
         except Exception as exc:
             record["status"] = "failed"
             record["error"] = str(exc)
@@ -637,8 +700,8 @@ class Module(BaseModule):
             item["centered"] = True
             item["touched"] = True
         self._save_draft()
-        self.log_event(f"中位校准完成：{len(ids)} 颗当前位置已设为 {CENTER}")
-        return {"ok": True, "centered": ids, "target": CENTER, "results": record["results"],
+        self.log_event(f"中位校准完成：{len(ids)} 颗当前位置已设为 {target}")
+        return {"ok": True, "centered": ids, "target": target, "results": record["results"],
                 "backup_path": str(self.center_backup_path)}
 
     async def _center_undo(self, args: dict) -> dict:
@@ -649,6 +712,8 @@ class Module(BaseModule):
         backup = record.get("backup") or {}
         if not backup:
             raise denied("没有可撤销的中位校准备份")
+        self._check_journal_profile(record, await self._maintenance_profile("restore"))
+        self._center_ticket = None
         restore = getattr(self.hal, "restore_center_backup", None)
         if restore is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "restore_center_backup", None)):
             raise unsupported("当前舵机驱动不支持恢复中位备份")
@@ -673,6 +738,11 @@ class Module(BaseModule):
         self._need_session()
         name = str(args.get("name") or args.get("pose") or "")
         snapshot = self.hal.snapshot_servos() or {}
+        profile = snapshot.get("maintenance") or {}
+        if profile.get("available") is True and (
+                profile.get("layout_id") != "microduck-15" or set(self._joint_names()) != set(JOINT_IDS)
+                or profile.get("target") != CENTER or profile.get("ticks_per_turn") != 4096):
+            raise unsupported("当前设备与此官方姿势的机械布局或刻度不同")
         directions = {int(row["id"]): row.get("model_direction") for row in snapshot.get("items", [])}
         if snapshot.get("source") == "robotd" and any(directions.get(sid) not in (-1, 1) for sid in JOINT_IDS):
             raise unsupported("robotd 尚未提供完整关节方向，请更新配套版本；不能猜测方向执行姿势")
@@ -695,12 +765,11 @@ class Module(BaseModule):
         # 卸力/急停必须随时可用；只有“加力”才要求已进入调试会话。
         if on:
             self._need_session()
-        ids = args.get("ids")
-        ids = [int(i) for i in ids] if ids else None
+        ids = self._ids(args, self._joint_names()) if args.get("ids") is not None else None
         await self.hal.servo_torque(on, ids)
         self.log_event("全部加力（保持）" if on else "卸力——鸭子会软下来，扶一下",
                        level="info" if on else "warning")
-        return {"ok": True, "on": on, "ids": ids or JOINT_IDS}
+        return {"ok": True, "on": on, "ids": ids or list(self._joint_names())}
 
     # ---------------- 停止 ----------------
     async def _stop(self, args: dict) -> dict:
@@ -708,7 +777,7 @@ class Module(BaseModule):
         snap = self.hal.snapshot_servos() or {}
         items = snap.get("items") or []
         if not items:
-            items = [await self.hal.servo_read(sid) for sid in JOINT_IDS]
+            items = [await self.hal.servo_read(sid) for sid in self._joint_names()]
         goals = {int(i["id"]): int(i["pos"]) for i in items if "pos" in i}
         sync = getattr(self.hal, "write_goal_batch", None)
         if sync:
@@ -821,7 +890,7 @@ class Module(BaseModule):
             snap = self.hal.snapshot_servos() or {}
         items = list(snap.get("items") or [])
         if not items:
-            items = [await self.hal.servo_read(sid) for sid in JOINT_IDS]
+            items = [await self.hal.servo_read(sid) for sid in self._joint_names()]
 
         buf = io.StringIO()
         wr = csv.writer(buf)
@@ -830,7 +899,7 @@ class Module(BaseModule):
         for it in items:
             sid = int(it["id"])
             draft = self._draft["items"].get(str(sid), {})
-            wr.writerow([sid, JOINT_NAMES[JOINT_IDS.index(sid)] if sid in JOINT_IDS else "",
+            wr.writerow([sid, self._joint_names().get(sid, ""),
                          it.get("pos"), it.get("speed", 0), it.get("load"), it.get("volt"),
                          it.get("temp"), int(bool(it.get("torque"))),
                          draft.get("offset", 0), draft.get("direction", 1),

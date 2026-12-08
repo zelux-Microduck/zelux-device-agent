@@ -37,7 +37,7 @@ except ImportError:
     # 迁移期兼容：旧镜像尚未安装独立驱动包时继续可启动。
     from .radxa_fan import RadxaFan
     from .radxa_imu import RadxaIMU
-    from .radxa_servo import RadxaServo
+    RadxaServo = None
     from .radxa_tof import RadxaTof
 
     RadxaCamera = None
@@ -206,48 +206,62 @@ class RadxaHal(Hal):
                 "motiond": self._motion_sock.exists()}
 
     # ---------------- 舵机 ----------------
+    def _servo_driver(self):
+        if self.servo is None:
+            raise ZeluxError("未安装独立舵机驱动，无法访问舵机维护", "unavailable")
+        return self.servo
+
+    async def center_profile(self) -> dict:
+        method = getattr(self._servo_driver(), "center_profile", None)
+        if not callable(method):
+            raise ZeluxError("请更新独立舵机驱动以读取维护配置", "unavailable")
+        return await method()
+
     async def servo_take(self, supported: bool = False) -> dict:
-        return await self.servo.take(supported=supported)
+        return await self._servo_driver().take(supported=supported)
 
     async def servo_release(self) -> dict:
-        return await self.servo.release()
+        return await self._servo_driver().release()
 
     async def servo_read(self, sid: int) -> dict:
-        return await self.servo.servo_read(sid)
+        return await self._servo_driver().servo_read(sid)
 
     async def servo_write(self, sid: int, reg: int, value: int, eeprom: bool = False,
                           confirmed: bool = False) -> None:
-        return await self.servo.servo_write(sid, reg, value, eeprom, confirmed)
+        return await self._servo_driver().servo_write(sid, reg, value, eeprom, confirmed)
 
     async def servo_torque(self, on: bool, ids: list[int] | None = None) -> None:
-        return await self.servo.servo_torque(on, ids)
+        return await self._servo_driver().servo_torque(on, ids)
 
     async def servo_sync_goal(self, goals: dict[int, int]) -> None:
-        return await self.servo.servo_sync_goal(goals)
+        return await self._servo_driver().servo_sync_goal(goals)
 
     async def read_all(self) -> dict:
-        return await self.servo.read_all()
+        return await self._servo_driver().read_all()
 
     async def write_goal_batch(self, goals: dict[int, int], speed=None) -> None:
-        return await self.servo.write_goal_batch(goals, speed)
+        return await self._servo_driver().write_goal_batch(goals, speed)
 
     async def set_offset(self, sid: int, ticks: int) -> None:
-        return await self.servo.set_offset(sid, ticks)
+        return await self._servo_driver().set_offset(sid, ticks)
 
     async def servo_goal(self, sid: int, pos: int) -> dict:
-        return await self.servo.servo_goal(sid, pos)
+        return await self._servo_driver().servo_goal(sid, pos)
 
-    async def center_backup(self, ids: list[int]) -> dict:
-        return await self.servo.center_backup(ids)
+    async def center_backup(self, ids: list[int], expected=None) -> dict:
+        return await self._servo_driver().center_backup(ids, expected=expected)
 
     async def center_servos(self, ids: list[int], target=2048, backup=None) -> dict:
-        return await self.servo.center_servos(ids, target, backup)
+        return await self._servo_driver().center_servos(ids, target, backup)
 
     async def restore_center_backup(self, backup: dict) -> dict:
-        return await self.servo.restore_center_backup(backup)
+        return await self._servo_driver().restore_center_backup(backup)
 
     def snapshot_servos(self) -> dict:
-        return self.servo.snapshot_servos()
+        return self.servo.snapshot_servos() if self.servo is not None else {
+            "online": 0, "items": [], "bus": "shared", "maintenance": {
+                "schema": "zelux.servo-maintenance/v1", "available": False, "joints": [], "capabilities": {},
+                "reason": "独立舵机驱动未安装或无法加载"}}
 
     # ---------------- 传感器 ----------------
     def snapshot_imu(self) -> dict:
@@ -335,7 +349,7 @@ class RadxaHal(Hal):
         }.get(name)
         if not rad:
             return
-        snapshot = self.servo.snapshot_servos() or {}
+        snapshot = self.snapshot_servos() or {}
         if type(snapshot.get("leg_ids_mirrored")) is not bool:
             raise hardware("缺少 robotd 实际左右腿映射，拒绝猜测姿势，请先读取舵机")
         directions = {int(row["id"]): row.get("model_direction") for row in snapshot.get("items", [])}
@@ -345,16 +359,16 @@ class RadxaHal(Hal):
             raise hardware("缺少逐舵机软件方向，拒绝猜测姿势")
         goals = {sid: int(2048 + directions[sid] * r * 4096 / 6.283185)
                  for sid, r in zip(physical_ids, rad)}
-        await self.servo.servo_torque(True)
-        await self.servo.servo_sync_goal(goals)
+        await self._servo_driver().servo_torque(True)
+        await self._servo_driver().servo_sync_goal(goals)
         self.log.warning("没有 motiond：姿势 %s 是直接写舵机摆出来的，没有平衡控制", name)
 
     async def relax(self) -> dict:
         self._robot_motion.inhibit()
         # A maintenance lease uses its existing authenticated channel, never
         # acquires a new lease or opens the UART merely to emergency-stop.
-        if (self.servo.snapshot_servos() or {}).get("bus") == "taken":
-            await self.servo.servo_torque(False)
+        if (self.snapshot_servos() or {}).get("bus") == "taken":
+            await self._servo_driver().servo_torque(False)
         else:
             await self._robot_motion.relax()
             return {"ok": True, "pending": True}
