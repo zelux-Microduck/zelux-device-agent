@@ -55,7 +55,7 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_backup_refuses_energized_servo(self):
         driver = self.make()
-        driver.servo_read = AsyncMock(return_value={"pos": 2048, "offset": 0, "torque": True})
+        driver._read_center_sample = lambda sid: {"pos": 2048, "offset": 0, "torque": True}
         with self.assertRaises(self.driver_error):
             await driver.center_backup([20])
 
@@ -192,6 +192,107 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(driver.center_backup.await_count, 1)
             with self.assertRaises(ZeluxError):
                 await module.cmd("center_undo", {})
+
+    def center_module(self, driver, state_dir):
+        ctx = SimpleNamespace(hal=driver, config=SimpleNamespace(state_dir=state_dir), state={},
+                              hub=SimpleNamespace(log_line=lambda *args, **kwargs: None))
+        module = Module(ctx)
+        module._session = {"since": 0}
+        return module
+
+    async def test_center_uses_verified_full_angle_feedback_and_raw_cas(self):
+        driver = self.make()
+        positions = {11: 4136, 12: 4164, 13: 4210, 23: 32862, 31: 4198}
+        single_turn = {11: 40, 12: 68, 13: 114, 23: 4002, 31: 102}
+        setup = bytearray(32)
+        setup[2:4] = (4095).to_bytes(2, "little")
+        setup[18-9], setup[33-9] = 52, 4
+        writes = []
+        def command(op, **params):
+            if op == "set_offset":
+                writes.append((params["servo_id"], params["expected_position"], params["offset"]))
+                self.assertTrue(params["confirmed"])
+                return {"data": json.dumps({"offset_after": params["offset"]}).encode()}
+            self.assertEqual(op, "read_register")
+            data = {56: positions[params["servo_id"]].to_bytes(2, "little"), 9: setup,
+                    0: [3, 46, 0, 10, 31]}[params["address"]]
+            self.assertEqual(params["length"], len(data))
+            return {"data": data}
+        driver._servo_command_sync = command
+        with tempfile.TemporaryDirectory() as state_dir:
+            module = self.center_module(driver, state_dir)
+            request = {"ids": list(positions)}
+            preview = await module.cmd("center_plan", request)
+            for row in preview["rows"]:
+                self.assertEqual(row["pos"], single_turn[row["id"]])
+                self.assertEqual(row["raw_pos"], positions[row["id"]])
+                self.assertEqual(row["diff_deg"], round((2048-row["pos"])*360/4096, 1))
+            self.assertEqual(writes, [])
+            setup[18-9] = 0   # Configuration changes after preview. Forged client metadata cannot override it.
+            for op in ("center_plan", "center"):
+                with self.subTest(op=op), self.assertRaises((ZeluxError, self.driver_error)) as error:
+                    await module.cmd(op, {**request, "confirm": True, "phase": 52, "raw_pos": 2048})
+                for sid, pos in positions.items():
+                    self.assertIn(f"{sid} 号寄存器 56 原始值 {pos}（0x{pos:04X}）", str(error.exception))
+                self.assertIn("解码位置 -94", str(error.exception))
+                self.assertFalse(module.center_backup_path.exists())
+                self.assertEqual(writes, [])
+            setup[18-9] = 52
+            await module.cmd("center", {**request, "confirm": True})
+            self.assertEqual(writes, [(sid, raw, single_turn[sid]-2048) for sid, raw in positions.items()])
+            backup = json.loads(module.center_backup_path.read_text())["backup"]["23"]
+            self.assertEqual((backup["pos"], backup["phase"], backup["identity"]), (32862, 52, [3,46,0,10,31]))
+
+    async def test_legacy_preflight_failure_archived_only_after_live_offset_checks(self):
+        driver = self.make()
+        samples = {20: {"pos": 2050, "offset": 0, "torque": False},
+                   21: {"pos": 4150, "offset": -7, "torque": False}}
+        driver._read_center_sample = lambda sid: dict(samples[sid])
+        driver.servo_read = AsyncMock(side_effect=lambda sid: dict(samples[sid]))
+        driver._offset_compare_set = AsyncMock(return_value={"offset_after": 2})
+        record = {"status": "failed", "ids": [20, 21], "ts": 1234.5, "target": 2048, "results": {},
+                  "error": "invalid STS center preview", "backup": {
+                      "20": {"pos": 4147, "offset": 0, "torque": False},
+                      "21": {"pos": 4162, "offset": -8, "torque": False}}}
+        with tempfile.TemporaryDirectory() as state_dir:
+            module = self.center_module(driver, state_dir)
+            module.center_backup_path.write_text(json.dumps(record))
+            args = {"ids": [20], "confirm": True}
+            await module.cmd("center_plan", {"ids": [20]})
+            with self.assertRaisesRegex(ZeluxError, "21 号当前偏移"):
+                await module.cmd("center", args)
+            self.assertEqual(json.loads(module.center_backup_path.read_text()), record)
+            self.assertFalse(list(module.center_backup_path.parent.glob("*.preflight-*.json")))
+            driver._offset_compare_set.assert_not_awaited()
+            samples[21]["offset"] = -8
+            await module.cmd("center", args)
+            archive, = module.center_backup_path.parent.glob("*.preflight-*.json")
+            self.assertEqual(json.loads(archive.read_text()), record)
+            completed = json.loads(module.center_backup_path.read_text())
+            self.assertEqual(completed["status"], "complete")
+            self.assertEqual(completed["ids"], [20])
+            driver._offset_compare_set.assert_awaited_once_with(20, 0, 2, 2050)
+
+    async def test_rejects_uncertain_legacy_failures_without_touching_journal(self):
+        driver = self.make()
+        driver.servo_read = AsyncMock()
+        driver._offset_compare_set = AsyncMock()
+        base = {"status": "failed", "ids": [20], "ts": 1.0, "target": 2048, "results": {},
+                "error": "invalid STS center preview", "backup": {"20": {"pos": 4147, "offset": 0, "torque": False}}}
+        invalid = [{"error": "write failed"}, {"results": {"20": {"offset_after": 0}}},
+                   {"ids": [20, 21]}, {"ids": [20, 20]}, {"status": "prepared"},
+                   {"backup": {"20": {"pos": 2048, "offset": 0, "torque": False}}},
+                   {"backup": {"20": {"pos": 4147, "offset": True, "torque": False}}}]
+        with tempfile.TemporaryDirectory() as state_dir:
+            module = self.center_module(driver, state_dir)
+            for change in invalid:
+                record = {**base, **change}
+                module.center_backup_path.write_text(json.dumps(record))
+                with self.subTest(change=change), self.assertRaisesRegex(ZeluxError, "未完成"):
+                    await module.cmd("center", {"ids": [20], "confirm": True})
+                self.assertEqual(json.loads(module.center_backup_path.read_text()), record)
+            driver.servo_read.assert_not_awaited()
+            driver._offset_compare_set.assert_not_awaited()
 
     async def test_successive_centers_keep_first_backup(self):
         driver = self.make()

@@ -139,8 +139,12 @@ def encode_speed(speed: int) -> bytes:
     return struct.pack("<H", raw & 0xFFFF)
 
 
-def decode_speed(raw: int) -> int:
+def decode_signed_feedback(raw: int) -> int:
+    """HD-1910 position and speed feedback use a 15-bit magnitude and bit 15 for sign."""
     return -(raw & 0x7FFF) if raw & 0x8000 else (raw & 0x7FFF)
+
+
+decode_speed = decode_signed_feedback
 
 
 def decode_load(raw: int) -> float:
@@ -158,6 +162,8 @@ def _le16(buf: bytes, off: int = 0) -> int:
 # Do not reuse this codec for other STS models without a verified profile.
 OFFSET_SIGN = 0x8000
 OFFSET_MAGNITUDE = 0x07FF
+# Registers 0..4 of the HD-1910/3.46 hardware verified for extended feedback.
+HD1910_FULL_ANGLE_ID = (3, 46, 0, 10, 31)
 
 
 def encode_signed_magnitude(value: int) -> bytes:
@@ -182,6 +188,54 @@ def center_offset(offset: int, position: int, target: int = CENTER) -> int:
     if result == -2048:
         raise ValueError("center offset is at the unrepresentable half-turn boundary")
     return result
+
+
+def center_position(sample: dict) -> int:
+    """Convert signed, continuous register 56 feedback only for verified single-turn servos."""
+    raw = sample.get("pos")
+    if type(raw) is not int or not 0 <= raw <= 0xffff:
+        raise ValueError(f"寄存器 56 位置读数无效（{raw!r}）")
+    signed = decode_signed_feedback(raw)
+    mode, low, high, phase = (sample.get(key) for key in ("mode", "min_angle", "max_angle", "phase"))
+    # Older saved samples only carried a one-turn reading, offset and torque.
+    if raw >= FULL_TURN or any(key in sample for key in ("mode", "min_angle", "max_angle")):
+        detail = f"寄存器 56 原始值 {raw}（0x{raw:04X}），解码位置 {signed}"
+        if (type(mode) is not int or mode not in (0, 4) or type(low) is not int or type(high) is not int
+                or not 0 <= low < high < FULL_TURN):
+            raise ValueError(f"{detail}；需要单圈位置模式 0 或 4 和有效角度限位（模式 {mode}，限位 {low}..{high}）")
+        if raw >= FULL_TURN and (type(phase) is not int or not 0 <= phase <= 255 or not phase & 0x10):
+            raise ValueError(f"{detail}；相位寄存器 18 未确认全角度反馈（bit4）")
+        if raw >= FULL_TURN and sample.get("identity") != list(HD1910_FULL_ANGLE_ID):
+            raise ValueError(f"{detail}；扩展位置校准需要已验证的 HD-1910 固件 3.46，"
+                             f"寄存器 0..4 实测 {sample.get('identity')}")
+    return signed % FULL_TURN
+
+
+def plan_center_offsets(samples: dict, target: int = CENTER) -> dict[int, int]:
+    """Validate the entire HD-1910 batch before returning any prospective offsets."""
+    if target != CENTER:
+        raise ValueError("HD-1910 中位目标必须为 2048")
+    planned, issues = {}, []
+    for sid, sample in samples.items():
+        offset = sample.get("offset")
+        if sample.get("torque"):
+            issues.append(f"{sid} 号仍在加力，请先固定支撑并卸力")
+        if type(offset) is not int or abs(offset) > OFFSET_MAGNITUDE:
+            issues.append(f"{sid} 号寄存器 31 偏移无效（{offset!r}）")
+            continue
+        try:
+            pos = center_position(sample)
+        except ValueError as exc:
+            issues.append(f"{sid} 号{exc}")
+            continue
+        try:
+            planned[sid] = center_offset(offset, pos, target)
+        except ValueError:
+            issues.append(f"{sid} 号位置 {pos}、偏移 {offset} 正好落在无法表示的半圈边界")
+    if issues:
+        raise ValueError("中位预检未通过：" + "；".join(issues) +
+                         "。请核对模式、相位和限位；如处于半圈边界，请固定支撑、卸力后轻移该关节并重新预览。")
+    return planned
 
 
 def encode_reg(value: int, width: int, *, signed_magnitude: bool = False) -> bytes:
@@ -281,7 +335,7 @@ class FakeLink:
 
     @staticmethod
     def _defaults(sid: int) -> dict[int, int]:
-        return {5: sid, 6: 7, 8: 1, 9: 0, 11: 4095, 18: 52, 19: 52,
+        return {**dict(enumerate(HD1910_FULL_ANGLE_ID)), 5: sid, 6: 7, 8: 1, 9: 0, 11: 4095, 18: 52, 19: 52,
                 21: 16, 22: 32, 23: 8, 31: 0, 33: 0, 40: 0, 41: 0,
                 42: CENTER, 44: 0, 46: 0, 48: 1000, 50: 5, 51: 0, 55: 1,
                 56: CENTER, 58: 0, 60: 0, 62: 78, 63: 32}
@@ -320,7 +374,7 @@ class FakeLink:
 
     # -- 假固件 --
     def _mem(self, sid: int) -> dict[int, int]:
-        mem: dict[int, int] = {}
+        mem = {addr: self.regs[sid][addr] for addr in range(5)}
         for addr, width in ADDR_WIDTH.items():
             v = self.regs[sid].get(addr, 0) & 0xFFFF
             for k in range(width):
@@ -373,7 +427,10 @@ class FakeLink:
             target = _le16(p, 0) if len(p) >= 2 else CENTER
             current = self.regs[sid].get(REG["pos"][0], CENTER)
             old_offset = decode_signed_magnitude(self.regs[sid].get(REG["offset"][0], 0))
-            new_offset = center_offset(old_offset, current, target)
+            regs = self.regs[sid]
+            pos = center_position({"pos": current, "min_angle": regs[9], "max_angle": regs[11],
+                                   "phase": regs[18], "mode": regs[33], "identity": [regs[i] for i in range(5)]})
+            new_offset = center_offset(old_offset, pos, target)
             self.regs[sid][REG["offset"][0]] = struct.unpack("<H", encode_signed_magnitude(new_offset))[0]
             self.regs[sid][REG["pos"][0]] = target
             self._reply(sid, b"")
@@ -863,17 +920,18 @@ class RadxaServo:
                                             servo_id=int(sid), address=18, length=1)
             off = bytes(offset.get("data") or [])
             ph = bytes(phase.get("data") or [])
+            power = bytes(torque.get("data") or [])
+            if len(power) != 1 or len(off) != 2:
+                raise hardware(f"{sid} 号舵机扭矩或偏移寄存器回读不完整")
             rec = {"id": int(sid), "pos": _le16(raw, 0),
                    "speed": decode_speed(_le16(raw, 2)),
                    "load": round(decode_load(_le16(raw, 4)), 1),
                    "volt": round(raw[6] / 10.0, 1), "temp": raw[7],
-                   "torque": bool((torque.get("data") or [0])[0])}
-            if len(off) == 2:
-                signed = _le16(off, 0)
-                try:
-                    rec["offset"] = decode_signed_magnitude(signed)
-                except ValueError as exc:
-                    raise hardware(f"{sid} 号舵机偏移编码异常：{exc}；保留备份，禁止猜测转换") from exc
+                   "torque": bool(power[0])}
+            try:
+                rec["offset"] = decode_signed_magnitude(_le16(off, 0))
+            except ValueError as exc:
+                raise hardware(f"{sid} 号舵机偏移编码异常：{exc}；保留备份，禁止猜测转换") from exc
             if ph:
                 rec["phase"] = ph[0]
                 rec["direction"] = -1 if ph[0] & 1 else 1
@@ -998,13 +1056,43 @@ class RadxaServo:
         await self.write_goal_batch({int(sid): int(pos)}, speed=200)
         return {"id": int(sid), "pos": int(pos)}
 
+    def _read_center_sample(self, sid: int) -> dict:
+        def read(address, length):
+            if self.sim:
+                data = self._ensure().read(sid, address, length)
+            else:
+                response = self._servo_command_sync("read_register", servo_id=sid, address=address, length=length)
+                data = bytes(response.get("data") or [])
+            if not data or len(data) != length:
+                raise hardware(f"{sid} 号舵机寄存器 {address} 回读不完整，无法核对中位")
+            return data
+
+        # The maintenance IPC permits up to 32 bytes. Read 9..40 together so
+        # the angle limits, phase, offset, mode and torque refer to one sample.
+        setup = read(9, 32)
+        raw = _le16(read(56, 2))
+        try:
+            offset = decode_signed_magnitude(_le16(setup, 31 - 9))
+        except ValueError as exc:
+            raise hardware(f"{sid} 号舵机偏移编码异常：{exc}") from exc
+        sample = {"pos": raw, "offset": offset, "torque": bool(setup[40 - 9]),
+                  "min_angle": _le16(setup, 0), "max_angle": _le16(setup, 11 - 9),
+                  "phase": setup[18 - 9], "mode": setup[33 - 9]}
+        if raw >= FULL_TURN:
+            sample["identity"] = list(read(0, 5))
+        return sample
+
     async def center_backup(self, ids: list[int]) -> dict:
         backup = {}
-        for sid in ids:
-            rec = await self.servo_read(int(sid))
-            if rec.get("torque"):
-                raise hardware(f"{sid} 号仍在加力：先固定支撑机体并显式卸力，再进行中位校准")
-            backup[int(sid)] = {"pos": rec["pos"], "offset": rec["offset"], "torque": False}
+        async with self._lock:
+            if not self.sim:
+                self._need_robotd_session()
+            for sid in ids:
+                backup[int(sid)] = await asyncio.to_thread(self._read_center_sample, int(sid))
+        try:
+            plan_center_offsets(backup)
+        except ValueError as exc:
+            raise hardware(str(exc)) from exc
         return backup
 
     async def _offset_compare_set(self, sid: int, expected: int, offset: int,
@@ -1018,7 +1106,10 @@ class RadxaServo:
                 if not rec or rec["torque"] or rec["offset"] != expected:
                     raise hardware("center backup is stale or torque is on")
                 if position is not None:
-                    if abs(rec["pos"] - position) > 2:
+                    if abs(decode_signed_feedback(rec["pos"]) - decode_signed_feedback(position)) > 2:
+                        raise hardware("center preview is stale")
+                    sample = await asyncio.to_thread(self._read_center_sample, sid)
+                    if plan_center_offsets({sid: sample})[sid] != offset:
                         raise hardware("center preview is stale")
                     ok = await asyncio.to_thread(proto.calibrate_to, sid, CENTER)
                 else:
@@ -1037,8 +1128,7 @@ class RadxaServo:
             raise hardware("only HD-1910 center 2048 is supported")
         rows = {int(k): v for k, v in (backup or {}).items()}
         # Validate the entire batch before the first EEPROM write.
-        planned = {int(sid): center_offset(int(rows[int(sid)]["offset"]), int(rows[int(sid)]["pos"]), target)
-                   for sid in ids}
+        planned = plan_center_offsets({int(sid): rows[int(sid)] for sid in ids}, target)
         results = {}
         try:
             for sid in ids:

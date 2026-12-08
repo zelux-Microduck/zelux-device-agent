@@ -24,6 +24,7 @@ from pathlib import Path
 
 from ..errors import ZeluxError, denied, hardware, unsupported
 from ..hal.base import JOINT_IDS, JOINT_NAMES
+from ..hal.radxa_servo import center_position, plan_center_offsets
 from ..servo_mapping import mirror_leg_id
 from .base import BaseModule
 
@@ -90,6 +91,35 @@ def _write_json(path: Path, data: dict) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), "utf-8")
     tmp.replace(path)
+
+
+def _legacy_center_preflight_failure(record: dict) -> bool:
+    """Identify the old driver's two failures that preceded every offset write."""
+    if (set(record) != {"status", "results", "target", "error", "ts", "ids", "backup"}
+            or type(record["ts"]) not in (float, int) or not 0 < record["ts"] < math.inf
+            or type(record["target"]) is not int or record["target"] != CENTER
+            or record["status"] != "failed" or record["results"] != {}
+            or record.get("error") not in ("invalid STS center preview",
+                                           "center offset is at the unrepresentable half-turn boundary")):
+        return False
+    ids, saved = record.get("ids"), record.get("backup")
+    if (not isinstance(ids, list) or not ids or any(type(i) is not int or i not in JOINT_IDS for i in ids)
+            or len(ids) != len(set(ids)) or not isinstance(saved, dict) or set(saved) != {str(i) for i in ids}):
+        return False
+    first_error = None
+    for sid in ids:
+        sample = saved[str(sid)]
+        if not isinstance(sample, dict) or set(sample) != {"torque", "pos", "offset"} or sample["torque"] is not False:
+            return False
+        pos, offset = sample.get("pos"), sample.get("offset")
+        if type(pos) is not int or not 0 <= pos <= 65535 or type(offset) is not int or abs(offset) > 2047:
+            return False
+        if first_error is None:
+            if pos >= 4096:
+                first_error = "invalid STS center preview"
+            elif (pos + offset) % 4096 == 0:
+                first_error = "center offset is at the unrepresentable half-turn boundary"
+    return first_error == record["error"]
 
 
 class Module(BaseModule):
@@ -536,16 +566,25 @@ class Module(BaseModule):
     async def _center_plan(self, args: dict) -> dict:
         self._need_session()
         ids = self._ids(args)
+        reader = getattr(self.hal, "center_backup", None)
+        samples = await reader(ids) if reader else {sid: await self.hal.servo_read(sid) for sid in ids}
+        self._preflight_center(samples)
         rows = []
-        for sid in ids:
-            rec = await self.hal.servo_read(sid)
-            pos = int(rec.get("pos"))
-            rows.append({"id": sid, "name": JOINT_NAMES[JOINT_IDS.index(sid)], "pos": pos,
+        for sid, rec in samples.items():
+            pos = center_position(rec)
+            rows.append({"id": sid, "name": JOINT_NAMES[JOINT_IDS.index(sid)], "pos": pos, "raw_pos": rec["pos"],
                          "target": CENTER, "offset": int(rec.get("offset", 0) or 0),
                          "torque": bool(rec.get("torque")),
                          "diff_deg": round((CENTER - pos) * 360 / 4096, 1)})
         return {"ok": True, "target": CENTER, "rows": rows,
                 "warning_deg": 30, "can_undo": self.center_backup_path.exists()}
+
+    @staticmethod
+    def _preflight_center(samples):
+        try:
+            plan_center_offsets(samples)
+        except ValueError as exc:
+            raise denied(str(exc)) from exc
 
     async def _center(self, args: dict) -> dict:
         self._need_session()
@@ -557,9 +596,24 @@ class Module(BaseModule):
         if center is None or backup_reader is None or not callable(getattr(getattr(self.hal, "servo", self.hal), "center_servos", None)):
             raise unsupported("当前舵机驱动不支持 HD-1910 中位校准")
         previous = _load_json(self.center_backup_path, {})
-        if self.center_backup_path.exists() and previous.get("status") != "complete":
+        retry_preflight = _legacy_center_preflight_failure(previous)
+        if self.center_backup_path.exists() and previous.get("status") != "complete" and not retry_preflight:
             raise denied("已有未完成中位校准备份：请先恢复，不能覆盖失败或中断的备份")
         backup = await backup_reader(ids)
+        self._preflight_center(backup)
+        if retry_preflight:
+            # An earlier version journaled the samples before doing its batch
+            # validation. Preserve even that journal and verify ALL original
+            # offsets, including joints omitted from this new request.
+            for key, saved in previous["backup"].items():
+                sid = int(key)
+                actual = backup[sid] if sid in backup else await self.hal.servo_read(sid)
+                current = actual.get("offset")
+                if type(current) is not int or current != saved["offset"]:
+                    raise denied(f"{sid} 号当前偏移与旧备份不一致，保留备份，请先检查校准记录")
+            archive = self.center_backup_path.with_name(f"servo_center_backup.preflight-{time.time_ns()}.json")
+            self.center_backup_path.rename(archive)
+            previous = {}
         original = dict(previous.get("backup") or {})
         for key, row in backup.items():
             original.setdefault(str(key), row)  # Preserve the first pre-calibration state for undo.

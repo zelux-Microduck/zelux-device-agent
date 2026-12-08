@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-device-drivers
-          ref: 4f8785fd7e12b55e05ce4d6c8ad3008dde9824af
+          ref: 8ef91d136bc8b6d89661cb755cfb4cdcb6ed8289
           path: zelux-device-drivers
           persist-credentials: false
       - uses: actions/checkout@v4
