@@ -17,20 +17,20 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-device-drivers
-          ref: 9413dea01b0506fd8b474701414ea231b989f056
+          ref: d919cc3a839d607f29758f8b1493918a2cb4b2bd
           path: zelux-device-drivers
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-fan
-          ref: 584b63d7e27ea6534d171b85a92918d432a7e2ac
+          ref: 8833bba57266da1b3924061c214afedd254a9830
           path: zelux-fan
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-device-image
           token: ${{ secrets.ZELUX_CI_READ_TOKEN || github.token }}
-          ref: 305ddf88a143bb9fd26fc71b7632941e85c5c742
+          ref: d912a9f8362280f2a6bdce10dcdeaeab45b7d7e5
           path: zelux-device-image
           persist-credentials: false
       - uses: actions/setup-python@v5

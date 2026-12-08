@@ -94,6 +94,32 @@ class FanInstanceApiTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             driver.set_enabled.assert_awaited_with("cooling-main", enabled)
 
+    def test_real_board_without_fan_driver_cannot_acknowledge_virtual_changes(self) -> None:
+        ctx = FakeContext()
+        ctx.config.mode = "linux"
+        module = Module(ctx)
+        for op in ("manual", "curve", "auto"):
+            with self.assertRaises(ZeluxError) as caught:
+                self.loop.run_until_complete(module.cmd(op, {"pct": 75}))
+            self.assertEqual(caught.exception.code, "unavailable")
+
+    @unittest.skipIf(FanHelper is None, "standalone fan driver is not installed")
+    def test_read_preserves_driver_business_error_after_hal_startup_replacement(self) -> None:
+        ctx = FakeContext(driver=FakeFanDriver())
+        module = Module(ctx)
+        selected = FakeFanDriver()
+        selected.read = AsyncMock(side_effect=FanRequestError({"code": "not_found", "error": "missing fan"}))
+        selected.start, selected.stop = AsyncMock(), AsyncMock()
+        ctx.hal.fan = selected
+        self.loop.run_until_complete(module.start())
+        with self.assertRaises(ZeluxError) as caught:
+            self.loop.run_until_complete(module.cmd("read", {"instance_id": "cooler"}))
+        self.assertEqual(caught.exception.code, "not_found")
+        self.loop.run_until_complete(module.stop())
+        selected.start.assert_not_awaited()
+        selected.stop.assert_not_awaited()
+
+    @unittest.skipIf(FanHelper is None, "standalone fan driver is not installed")
     def test_service_rejection_keeps_business_code(self) -> None:
         driver = FakeFanDriver()
         driver.create_instance = AsyncMock(side_effect=FanRequestError(
@@ -115,6 +141,7 @@ class FanInstanceApiTests(unittest.TestCase):
             result = self.loop.run_until_complete(FanHelper("/unused").call({"op": "selftest"}))
         self.assertIsNone(result["ok"])
 
+    @unittest.skipIf(FanHelper is None, "standalone fan driver is not installed")
     def test_socket_client_preserves_rejection(self) -> None:
         reader = AsyncMock()
         reader.readline.return_value = b'{"api_version":1,"ok":false,"code":"resource_busy","error":"occupied"}\n'

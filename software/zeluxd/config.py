@@ -52,18 +52,22 @@ class Config:
         self.i2c_bus = int(os.environ.get("ZELUX_I2C_BUS", "-1" if self.mode == "linux" else "3"))
         self.tof_addr = int(os.environ.get("ZELUX_TOF_ADDR", "0x52"), 16)
         self.fan_socket = os.environ.get("ZELUX_FAN_SOCK", "/run/zelux/fan.sock")
+        self.pwm_setup_socket = os.environ.get("ZELUX_PWM_SETUP_SOCK", "/run/zelux/pwm-setup.sock")
+        self.pwm_setup_profile = os.environ.get("ZELUX_PWM_SETUP_PROFILE")
+        if self.mode == "linux" and self.pwm_setup_profile is None:
+            # Older launchers exported the board ID but kept the capability in board.json.
+            try:
+                board = json.loads(Path("/etc/zelux/board.json").read_text("utf-8"))
+                if isinstance(board, dict) and board.get("id") == self.board_id:
+                    self.pwm_setup_profile = board.get("pwm_setup")
+            except (OSError, ValueError):
+                pass
         self.robotctl = os.environ.get("ZELUX_ROBOTCTL", "/opt/robot/daemon/current/bin/robotctl")
         self.robotd_config = Path(os.environ.get("ZELUX_ROBOTD_CONFIG", "/etc/robot/robotd.toml"))
         self.robotd_socket = Path(os.environ.get("ZELUX_ROBOTD_SOCKET", "/run/robotd.sock"))
         self.robotd_imu_socket = os.environ.get(
             "ZELUX_ROBOTD_IMU_SOCK", "/run/zelux/robotd-imu.sock")
         self.robotd_imu_publish = _flag("ZELUX_ROBOTD_IMU_PUBLISH", self.mode in ("radxa", "linux"))
-        self.fan_channels = [
-            {"name": "顶部风扇", "pwm": 14, "gpio": 116, "pin": "GPIO3_C4", "tach": None},
-            {"name": "主板散热", "pwm": 12, "gpio": 149, "pin": "GPIO4_C6/PIN_24", "tach": 150},
-        ]
-        if self.mode == "linux":
-            self.fan_channels = []
         self._load_hardware()
 
     def _load_hardware(self) -> None:
@@ -78,20 +82,6 @@ class Config:
                 if 0 <= bus <= 32 and 0x08 <= address <= 0xFE:
                     self.i2c_bus, self.tof_addr = bus, address
             except (TypeError, ValueError):
-                pass
-        fan = raw.get("fan") if isinstance(raw, dict) else None
-        if isinstance(fan, dict) and isinstance(fan.get("channels"), list) and len(fan["channels"]) == 2:
-            try:
-                channels = []
-                for item in fan["channels"]:
-                    pwm, gpio = int(item["pwm"]), int(item["gpio"])
-                    tach = None if item.get("tach") in (None, "") else int(item["tach"])
-                    if not (0 <= pwm <= 255 and 0 <= gpio <= 1023 and (tach is None or 0 <= tach <= 1023)):
-                        raise ValueError
-                    channels.append({"name": str(item.get("name") or "风扇")[:32], "pwm": pwm, "gpio": gpio,
-                                     "pin": str(item.get("pin") or "")[:64], "tach": tach})
-                self.fan_channels = channels
-            except (KeyError, TypeError, ValueError):
                 pass
 
     def save_hardware(self, section: str, value: dict) -> None:

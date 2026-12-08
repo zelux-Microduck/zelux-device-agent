@@ -11,6 +11,7 @@ from zeluxd.modules.hardware import Module, load_catalog, atomic_json, playback_
 
 
 class Driver:
+    driver_id = "zelux.fan.radxa-pwm"
     def __init__(self):
         self.instances = []
         self.created = []
@@ -199,6 +200,7 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         await self.module.cmd("apply", {"token": preview["token"], "confirm": True})
         self.assertFalse(self.driver.created[0]["enabled"])
         self.assertTrue(self.driver.created[0]["active_low"])
+        self.assertEqual(self.driver.created[0]["driver_id"], self.driver.driver_id)
         self.assertEqual(self.driver.created[0]["pwm"]["chip"], 10)
         await self.module.validate_instance(self.driver.instances[0])
         with self.assertRaises(ZeluxError):
@@ -311,6 +313,51 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ZeluxError, "占用"):
             await self.preview()
 
+    async def test_bound_hat_can_be_renamed_without_fan_service_or_audio_preparation(self):
+        await self.commit()
+        self.driver.pwm_setup = AsyncMock(side_effect=RuntimeError("setup offline"))
+        self.driver.refresh = AsyncMock(side_effect=RuntimeError("fan offline"))
+        renamed = copy.deepcopy(self.topology)
+        renamed["hats"][0]["name"] = "Carrier"
+        with patch("zeluxd.modules.hardware.hat_speaker.notify_deployment") as notify:
+            result = await self.commit({"topology": renamed})
+        notify.assert_not_called()
+        self.driver.pwm_setup.assert_not_awaited()
+        self.driver.refresh.assert_not_awaited()
+        self.assertEqual(result["hardware"]["topology"], renamed)
+        self.assertNotIn("ready", result["hardware"]["resolved"][0])
+
+    async def test_browsing_hat_catalog_never_probes_a_bound_fan(self):
+        await self.commit()
+        self.driver.pwm_setup = AsyncMock(side_effect=RuntimeError("setup offline"))
+        state = (await self.module.cmd("catalog", {}))["hardware"]
+        self.driver.pwm_setup.assert_not_awaited()
+        self.assertEqual(state["resolved"][0]["device_id"], "fan-1")
+        self.assertNotIn("ready", state["resolved"][0])
+
+    async def test_last_disabled_binding_can_be_removed_with_setup_service_offline(self):
+        await self.commit()
+        self.driver.pwm_setup = AsyncMock(side_effect=RuntimeError("setup offline"))
+        unbound = {"topology": {**self.topology, "bindings": []}}
+        good_refresh = self.driver.refresh
+        self.driver.refresh = AsyncMock(return_value={})
+        with self.assertRaisesRegex(ZeluxError, "清单"):
+            await self.preview(unbound)
+        self.driver.refresh = good_refresh
+        result = await self.commit(unbound)
+        self.driver.pwm_setup.assert_not_awaited()
+        self.assertEqual(result["hardware"]["topology"]["bindings"], [])
+        self.assertFalse(self.driver.instances[0]["enabled"])
+
+    async def test_active_driver_identity_and_legacy_pwm_pin_metadata(self):
+        self.driver.driver_id = "test.custom-pwm"
+        await self.commit()
+        instance = self.driver.instances[0]
+        self.assertEqual(instance["driver_id"], self.driver.driver_id)
+        updated = copy.deepcopy(instance)
+        instance["pwm"]["pin_id"] = instance["pwm_pin"]
+        await self.module.validate_instance(updated)
+
     async def test_fg_uses_dynamic_chip_base_and_is_optional(self):
         self.topology["bindings"][0]["tach"] = True
         with self.assertRaisesRegex(ZeluxError, "FG"):
@@ -320,8 +367,21 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         (gpio / "label").write_text("2000000.pinctrl")
         (gpio / "base").write_text("512")
         (gpio / "ngpio").write_text("352")
+        # Physical pin numbers come from the setup service, not substrings in opaque IDs.
+        pins = (await self.driver.pwm_setup("status"))["pwm_setup"]["mapped_pins"]
+        pins.extend([{"id": "alternate-route", "pin": 24, "chip": 3, "channel": 0},
+                     {"id": "old-pin24-label", "pin": 17, "chip": 7, "channel": 0}])
+        self.driver.pwm_setup = AsyncMock(return_value={"pwm_setup": {"mapped_pins": pins}})
+        other = {"id": "other", "enabled": False, "pwm_pin": "alternate-route", "pwm": {"chip": 3, "channel": 0}}
+        self.driver.instances.append(other)
+        with self.assertRaisesRegex(ZeluxError, "占用"):
+            await self.preview()
+        other.update(pwm_pin="legacy-alias")
+        with self.assertRaisesRegex(ZeluxError, "占用"):
+            await self.preview()
+        other.update(pwm_pin="old-pin24-label", pwm={"chip": 7, "channel": 0})
         await self.commit()
-        self.assertEqual(self.driver.instances[0]["tach_gpio"], 640)
+        self.assertEqual(self.driver.created[0]["tach_gpio"], 640)
 
     async def test_failure_compensates_only_created_disabled_fan_and_retains_journal(self):
         from zeluxd.modules import hardware

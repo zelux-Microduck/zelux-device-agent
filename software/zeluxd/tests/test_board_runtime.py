@@ -21,7 +21,7 @@ class BoardRuntimeTests(unittest.TestCase):
         self.assertEqual(config.board_id, "generic-linux")
         self.assertEqual(config.servo_port, "/dev/ttyS1")
         self.assertEqual(config.i2c_bus, -1)
-        self.assertEqual(config.fan_channels, [])
+        self.assertFalse(config.pwm_setup_profile)
         self.assertTrue(config.robotd_imu_publish)
 
     def test_legacy_radxa_and_sim_keep_existing_defaults(self):
@@ -72,7 +72,7 @@ class BoardRuntimeTests(unittest.TestCase):
             def info(self):
                 return {"available": True}
         config = SimpleNamespace(i2c_bus=-1, tof_addr=0x52, fan_channels=[],
-                                 board_id="orangepi-zero3w", board_name="Orange Pi Zero 3W")
+                                 board_id="custom", board_name="PWM-capable board", pwm_setup_profile="verified-pwm")
         ctx = SimpleNamespace(config=config, log=logging.getLogger("test.board"))
         def factory(driver, *_args, **_kwargs):
             made.append(driver)

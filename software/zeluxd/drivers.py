@@ -153,9 +153,6 @@ RADXA_DRIVERS = (
     DriverDescriptor("zelux.camera.v4l2-libcamera", "V4L2 / libcamera", "1.1.0", "camera",
                      models=("UVC", "V4L2", "libcamera"),
                      capabilities={"snapshot": True, "stream": True, "firmware": False}),
-    DriverDescriptor("zelux.fan.radxa-pwm", "Radxa PWM 风扇", "1.1.0", "fan",
-                     models=("Zero 3W dual PWM fan",),
-                     capabilities={"channels": 2, "pwm": True, "tach": [False, True]}),
     DriverDescriptor("zelux.imu.multi-i2c", "QMI8658/MPU6050/ICM42688", "1.1.0", "imu",
                      models=("QMI8658", "MPU6050", "ICM42688"),
                      capabilities={"calibration": True, "firmware": False}),
@@ -241,7 +238,8 @@ class DriverRegistry:
             if device_class == "tof":
                 return "ready" if self.hal.snapshot_tof().get("state") == "ready" else "unavailable"
             if device_class == "fan":
-                return "ready" if self.hal.snapshot_fan().get("items") else "unavailable"
+                snapshot = self.hal.snapshot_fan()
+                return "ready" if snapshot.get("available", bool(snapshot.get("items"))) else "unavailable"
             if device_class == "imu":
                 snap = self.hal.snapshot_imu()
                 return "ready" if (snap.get("ok") or snap.get("device_ready")) else "unavailable"
@@ -269,7 +267,10 @@ class DriverRegistry:
             if device_class == "tof":
                 sensor = self.hal.snapshot_tof().get("sensor")
                 return [str(sensor).upper()] if sensor else []
-            if device_class in ("servo", "fan"):
+            if device_class == "fan":
+                instances = (self.hal.snapshot_fan().get("inventory") or {}).get("instances", [])
+                return list(dict.fromkeys(str(i["model"]) for i in instances if i.get("model")))
+            if device_class == "servo":
                 return list(driver.models[:1])
             if device_class == "camera":
                 info = self.hal.info().get("camera", {})

@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 from zeluxd.modules.fan import Module
 from zeluxd.errors import ZeluxError
-from zeluxd.hal.radxa_fan import RadxaFan as FallbackFan
 
 try:
     from zelux_drivers import create
@@ -64,26 +63,26 @@ class CrossLayerTests(unittest.IsolatedAsyncioTestCase):
                                       hub=SimpleNamespace(log_line=lambda *args, **kwargs: None)))
 
     async def test_production_driver_stable_id_and_lifecycle(self):
-        for driver in (create("zelux.fan.radxa-pwm"), FallbackFan()):
-            async def call(payload):
-                response = await asyncio.to_thread(self.controller.handle, {"api_version": 1, **payload})
-                if response.get("ok") is not True:
-                    raise FanRequestError(response)
-                return response
-            driver.helper.call = call
-            module = self.agent(driver)
-            result = await module.cmd("op", {"op": "instance_create", "instance": self.instance})
-            self.assertTrue(result["ok"])
-            self.assertEqual(result["fan"]["inventory"]["instances"], [self.instance])
-            await module.cmd("op", {"op": "manual", "instance_id": self.instance["id"], "pct": 30})
-            self.assertEqual((self.root / "pwmchip0/pwm0/duty_cycle").read_text(), "12000")
-            await module.cmd("op", {"op": "manual", "instance_id": self.instance["id"], "pct": 90})
-            self.assertEqual((self.root / "pwmchip0/pwm0/duty_cycle").read_text(), "36000")
-            for op in ("instance_disable", "instance_enable"):
-                self.assertTrue((await module.cmd("op", {"op": op, "instance_id": self.instance["id"]}))["ok"])
-            result = await module.cmd("op", {"op": "instance_delete", "instance_id": self.instance["id"], "confirm": True})
-            self.assertTrue(result["ok"])
-            self.assertEqual(result["fan"]["inventory"]["instances"], [])
+        driver = create("zelux.fan.radxa-pwm")
+        async def call(payload):
+            response = await asyncio.to_thread(self.controller.handle, {"api_version": 1, **payload})
+            if response.get("ok") is not True:
+                raise FanRequestError(response)
+            return response
+        driver.helper.call = call
+        module = self.agent(driver)
+        result = await module.cmd("op", {"op": "instance_create", "instance": self.instance})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["fan"]["inventory"]["instances"], [self.instance])
+        await module.cmd("op", {"op": "manual", "instance_id": self.instance["id"], "pct": 30})
+        self.assertEqual((self.root / "pwmchip0/pwm0/duty_cycle").read_text(), "12000")
+        await module.cmd("op", {"op": "manual", "instance_id": self.instance["id"], "pct": 90})
+        self.assertEqual((self.root / "pwmchip0/pwm0/duty_cycle").read_text(), "36000")
+        for op in ("instance_disable", "instance_enable"):
+            self.assertTrue((await module.cmd("op", {"op": op, "instance_id": self.instance["id"]}))["ok"])
+        result = await module.cmd("op", {"op": "instance_delete", "instance_id": self.instance["id"], "confirm": True})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["fan"]["inventory"]["instances"], [])
 
     async def test_package_business_error_translated_by_agent(self):
         driver = create("zelux.fan.radxa-pwm")
@@ -133,17 +132,17 @@ class CrossLayerTests(unittest.IsolatedAsyncioTestCase):
         self.instance = {**self.instance, "pwm_pin": "orangepi-zero3w-pin21-pwm0-pe3"}
         self.controller._pwm_readiness.return_value = {"mapped_pins": [{
             "id": self.instance["pwm_pin"], "ready": True, "chip": 0, "channel": 0}]}
-        for driver in (create("zelux.fan.radxa-pwm"), FallbackFan()):
-            async def call(payload):
-                response = self.controller.handle({"api_version": 1, **payload})
-                if response.get("ok") is not True:
-                    raise FanRequestError(response)
-                return response
-            driver.helper.call = call
-            module = self.agent(driver, mode="linux")
-            result = await module.cmd("op", {"op":"instance_create", "instance":self.instance})
-            self.assertTrue(result["ok"])
-            self.assertEqual(result["fan"]["inventory"]["instances"][0]["pwm_pin"], "orangepi-zero3w-pin21-pwm0-pe3")
-            await module.cmd("op", {"op":"manual", "instance_id":self.instance["id"], "pct":30})
-            self.assertEqual((self.root / "pwmchip0/pwm0/duty_cycle").read_text(), "12000")
-            await module.cmd("op", {"op":"instance_delete", "instance_id":self.instance["id"], "confirm":True})
+        driver = create("zelux.fan.radxa-pwm")
+        async def call(payload):
+            response = self.controller.handle({"api_version": 1, **payload})
+            if response.get("ok") is not True:
+                raise FanRequestError(response)
+            return response
+        driver.helper.call = call
+        module = self.agent(driver, mode="linux")
+        result = await module.cmd("op", {"op":"instance_create", "instance":self.instance})
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["fan"]["inventory"]["instances"][0]["pwm_pin"], "orangepi-zero3w-pin21-pwm0-pe3")
+        await module.cmd("op", {"op":"manual", "instance_id":self.instance["id"], "pct":30})
+        self.assertEqual((self.root / "pwmchip0/pwm0/duty_cycle").read_text(), "12000")
+        await module.cmd("op", {"op":"instance_delete", "instance_id":self.instance["id"], "confirm":True})

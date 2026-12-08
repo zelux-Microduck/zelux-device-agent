@@ -10,16 +10,13 @@
 并在 state 里标 `virtual:true`，让人一眼看出这不是真的在转。
 """
 from __future__ import annotations
+from typing import Any
 
 from ..errors import ZeluxError
 from ..hal.radxa_fan import DEFAULT_PCT, FanUnavailable, clamp_pct, normalize_curve
 from .base import BaseModule
+from .hardware import hardware_lock
 
-try:
-    from zelux_drivers.radxa.fan import FanUnavailable as PackageFanUnavailable
-except ImportError:
-    PackageFanUnavailable = FanUnavailable
-FAN_ERRORS = (FanUnavailable, PackageFanUnavailable)
 
 class Module(BaseModule):
     name = "fan"
@@ -32,11 +29,17 @@ class Module(BaseModule):
         self._manual: dict[int, int] = {}
 
         # 两条调用路径都认：契约里的 hal.fan_set/fan_read，或者 RadxaFan 驱动对象
-        self._driver = getattr(self.hal, "fan", None)
         self._set = getattr(self.hal, "fan_set", None)
         self._read = getattr(self.hal, "fan_read", None)
-        self._control = "service" if self._driver else ("hal" if self._set else "none")
         self._last_pct: int | None = None
+
+    @property
+    def _driver(self):
+        return getattr(self.hal, "fan", None)
+
+    @property
+    def _control(self):
+        return "service" if self._driver is not None else ("hal" if self._set else "none")
 
     # ---------------- 状态 ----------------
     def state(self) -> dict:
@@ -45,7 +48,7 @@ class Module(BaseModule):
         temp = self.hal.snapshot_temp()
 
         # 没有真实控制器时把手动值标成"演示"，别让人以为真改了转速
-        virtual = self._control == "none" and self.mode == "manual"
+        virtual = self.config.mode == "sim" and self._control == "none" and self.mode == "manual"
         if virtual:
             for i, item in enumerate(items):
                 item["pct"] = self._manual.get(i, item.get("pct", DEFAULT_PCT))
@@ -81,33 +84,23 @@ class Module(BaseModule):
             return False, "模拟模式没有真风扇：转速只是演示值", "接真机后才会真的转"
         return (False,
                 "HAL 没提供风扇接口（缺少 fan_set/fan_read）",
-                "确认 hal/radxa.py 里挂了 RadxaFan；或检查 zelux-fand 是否在跑")
+                "请检查当前板卡档案、设备驱动包和风扇服务")
 
     # ---------------- 生命周期 ----------------
     async def start(self) -> None:
-        if self._driver is not None and hasattr(self._driver, "start"):
-            await self._driver.start()
+        # The HAL owns start/stop and may replace the selected driver during startup.
+        if self._driver is not None:
             snap = self.state()["fan"]
             self.mode = snap.get("mode", self.mode)
             self.curve = normalize_curve(snap.get("curve"))
 
-    async def stop(self) -> None:
-        await super().stop()
-        if self._driver is not None and hasattr(self._driver, "stop"):
-            await self._driver.stop()
-        # Fan Agent has no PWM or temperature loop; zelux-fan owns both.
-
     # ---------------- 命令 ----------------
     async def cmd(self, op: str, args: dict) -> dict:
-        from .hardware import hardware_lock
         async with hardware_lock(self.ctx):
-            return await self._cmd(op, args)
-
-    async def _cmd(self, op: str, args: dict) -> dict:
-        try:
-            return await self._cmd(op, args)
-        except FAN_ERRORS as exc:
-            raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
+            try:
+                return await self._cmd(op, args)
+            except FanUnavailable as exc:
+                raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
 
     async def _cmd(self, op: str, args: dict) -> dict:
         args = args or {}
@@ -115,6 +108,8 @@ class Module(BaseModule):
             # 契约：`fan.op` + `{op:"manual", index:0, pct:80}`
             op = str(args.get("op", "") or args.get("mode", "") or "status")
         op = op.strip().lower()
+        if self._control == "none" and self.config.mode != "sim" and op in ("manual", "auto", "curve"):
+            raise ZeluxError("当前主控没有可用的风扇控制器", "unavailable")
 
         if op == "auto":
             return await self._set_mode("auto", args)
@@ -142,7 +137,7 @@ class Module(BaseModule):
             if op == "instance_enable":
                 try:
                     snapshot = await driver.refresh()
-                except FAN_ERRORS as exc:
+                except FanUnavailable as exc:
                     raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
                 inventory = snapshot.get("inventory", {}) if isinstance(snapshot, dict) else {}
                 existing = next((item for item in inventory.get("instances", [])
@@ -156,7 +151,7 @@ class Module(BaseModule):
                 await self._assert_pwm_mapping_ready(existing)
             try:
                 result = await driver.set_enabled(identifier, op == "instance_enable")
-            except FAN_ERRORS as exc:
+            except FanUnavailable as exc:
                 raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
             self._raise_on_driver_failure(result, "修改风扇实例状态失败")
             return {"ok": True, "result": result, "fan": self.state()["fan"]}
@@ -207,7 +202,7 @@ class Module(BaseModule):
         driver = self._require_instance_driver("pwm_readiness")
         try:
             result = await driver.pwm_readiness()
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
         return {"ok": True, **result}
 
@@ -227,17 +222,13 @@ class Module(BaseModule):
         try:
             return await driver.pwm_setup(setup_op, pin_id=pin_id, token=token,
                                           confirm=args.get("confirm") is True)
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
 
     async def _assert_detected_board(self):
         topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
         if topology:
-            from .hardware import load_catalog
-            try:
-                load_catalog(self.config).require_board((await topology.status())["board"])
-            except ValueError as exc:
-                raise ZeluxError(str(exc), "not_ready") from None
+            topology.require_detected_board()
 
     async def _instance_create(self, args: dict) -> dict:
         driver = self._require_instance_driver("create_instance")
@@ -258,7 +249,7 @@ class Module(BaseModule):
         await self._assert_pwm_mapping_ready(instance)
         try:
             result = await driver.create_instance(instance)
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
         self._raise_on_driver_failure(result, "创建风扇实例失败")
         return {"ok": True, "result": result, "fan": self.state()["fan"]}
@@ -270,7 +261,7 @@ class Module(BaseModule):
             raise ZeluxError("必须选择已验证就绪的物理 PWM 引脚", "denied")
         try:
             readiness = await driver.pwm_setup("status")
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
         profile = readiness.get("pwm_setup", {})
         pin = next((item for item in profile.get("mapped_pins", [])
@@ -306,14 +297,14 @@ class Module(BaseModule):
             await self._assert_pwm_mapping_ready(instance)
         try:
             result = await driver.update_instance(str(instance_id), instance)
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
         self._raise_on_driver_failure(result, "更新风扇实例失败")
         return {"ok": True, "result": result, "fan": self.state()["fan"]}
 
     async def _instance_delete(self, args: dict) -> dict:
         topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
-        if topology and any(b["device_id"] == args.get("instance_id") for b in topology._stored().get("bindings", [])):
+        if topology and topology.is_bound(args.get("instance_id")):
             raise ZeluxError("该风扇仍绑定 HAT 接口，请先禁用并解绑", "resource_busy")
         driver = self._require_instance_driver("delete_instance")
         instance_id = args.get("instance_id")
@@ -323,7 +314,7 @@ class Module(BaseModule):
             raise ZeluxError("删除风扇会停止并释放该实例，请先确认", "denied")
         try:
             result = await driver.delete_instance(str(instance_id))
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
         self._raise_on_driver_failure(result, "删除风扇实例失败")
         return {"ok": True, "result": result, "fan": self.state()["fan"]}
@@ -339,7 +330,7 @@ class Module(BaseModule):
             if self._driver is not None and hasattr(self._driver, "set_auto"):
                 try:
                     result = await self._driver.set_auto()
-                except FAN_ERRORS as exc:
+                except FanUnavailable as exc:
                     raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
                 self.mode = "auto"
                 return {"ok": True, **result, "fan": self.state()["fan"]}
@@ -364,7 +355,7 @@ class Module(BaseModule):
         if self._driver is not None and hasattr(self._driver, "set_curve"):
             try:
                 result = await self._driver.set_curve(self.curve)
-            except FAN_ERRORS as exc:
+            except FanUnavailable as exc:
                 raise ZeluxError(exc.message, getattr(exc, "code", "hardware")) from None
         else:
             result = {"ok": self._control == "none", "virtual": True}
@@ -387,12 +378,12 @@ class Module(BaseModule):
         if self._driver is not None and hasattr(self._driver, "self_test"):
             try:
                 res = await self._driver.self_test(args.get("instance_id", args.get("index")))
-            except FAN_ERRORS as exc:
+            except FanUnavailable as exc:
                 raise ZeluxError(exc.message, "denied") from None
             self.log_event("风扇自检：" + ("通过" if res.get("ok") else "有问题，看详情"))
             return res
         return {"ok": None, "available": False,
-                "reason": "这台机器没法自检（没有 RadxaFan 驱动）",
+                "reason": "当前风扇后端不提供自检",
                 "hint": "真机上启用 zelux-fand 后，自检会全速 1 秒读 tach 判断是否真的在转"}
 
     # ---------------- 下发 ----------------
@@ -407,7 +398,7 @@ class Module(BaseModule):
                 res = await self._set(index, clamp_pct(pct))
             else:
                 res = await self._driver.set_pct(index, clamp_pct(pct))
-        except FAN_ERRORS as exc:
+        except FanUnavailable as exc:
             self.log.warning("风扇调速失败：%s", exc.message)
             return {"ok": False, "index": index, "pct": clamp_pct(pct),
                     "reason": exc.message, "hint": exc.hint, "code": getattr(exc, "code", "hardware")}

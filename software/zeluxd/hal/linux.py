@@ -6,7 +6,7 @@ class LinuxHal(RadxaHal):
     backend = "linux"
 
     def _construct(self, kind: str, *, force_default: bool = False):
-        if kind == "fan" and self.ctx.config.board_id not in ("radxa-zero3w", "orangepi-zero3w"):
+        if kind == "fan" and not getattr(self.ctx.config, "pwm_setup_profile", None):
             self.driver_report[kind] = {
                 "requested": self._selection.get(kind), "loaded": None,
                 "available": False, "fallback": False,
@@ -23,7 +23,7 @@ class LinuxHal(RadxaHal):
         return super()._construct(kind, force_default=force_default)
 
     def snapshot_fan(self) -> dict:
-        if self.fan is None:
+        if self.fan is None and not getattr(self.ctx.config, "pwm_setup_profile", None):
             return {"available": False, "items": [],
                     "reason": "Selected board has no supported PWM backend",
                     "pwm_readiness": {"state": "unsupported_board", "mapped_pins": []}}

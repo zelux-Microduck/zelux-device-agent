@@ -4,7 +4,7 @@
 * `radxa_servo.RadxaServo` —— 15 颗总线舵机（/dev/ttyS2 @ 1 Mbps）
 * `radxa_imu.RadxaIMU`     —— I²C 外部 IMU（QMI8658 / MPU6050 / ICM42688 自动探测）
 * `radxa_tof.RadxaTof`     —— VL53L5CX 8×8（I²C-3 / 0x52）
-* `radxa_fan.RadxaFan`     —— fanctl socket 客户端（root 服务独占 PWM/GPIO）
+* 独立风扇驱动 —— fanctl socket 客户端（root 服务独占 PWM/GPIO）
 
 "拼"这件事本身有风险，所以：
 1. 任何一块起不来都只降级那一块，不许拉着整机崩；
@@ -35,7 +35,7 @@ try:
     DRIVER_SOURCE = "zelux-device-drivers"
 except ImportError:
     # 迁移期兼容：旧镜像尚未安装独立驱动包时继续可启动。
-    from .radxa_fan import RadxaFan
+    RadxaFan = None
     from .radxa_imu import RadxaIMU
     RadxaServo = None
     from .radxa_tof import RadxaTof
@@ -94,9 +94,6 @@ class RadxaHal(Hal):
     def _args(self, kind: str) -> tuple[tuple, dict]:
         if kind == "tof":
             return (self.ctx,), {"bus": self.ctx.config.i2c_bus, "addr": self.ctx.config.tof_addr}
-        if kind == "fan":
-            channels = getattr(self.ctx.config, "fan_channels", None)
-            return ((self.ctx,), {"fans": tuple(dict(item) for item in channels)}) if channels else ((self.ctx,), {})
         return (self.ctx,), {}
 
     def _builtin(self, kind: str):
@@ -271,7 +268,9 @@ class RadxaHal(Hal):
         return self.tof.snapshot_tof() if self.tof else {"available": False, "why": "I2C bus not configured"}
 
     def snapshot_fan(self) -> dict:
-        return self.fan.snapshot_fan()
+        if self.fan is not None:
+            return self.fan.snapshot_fan()
+        return {"available": False, "items": [], "reason": "风扇驱动不可用，请检查板卡档案和驱动包"}
 
     def snapshot_temp(self) -> float | None:
         return self._temp
