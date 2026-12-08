@@ -14,12 +14,13 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
-from .drivers import (DEVICE_CLASSES, MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
+from .drivers import (MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES,
                       MAX_ZIP_ENTRIES, ManifestError, verify_ed25519,
                       zip_entry_is_symlink)
 from .protocol import satisfies, version_tuple
 
 MAX_FIRMWARE_BYTES = 48 * 1024 * 1024
+FIRMWARE_CLASSES = {"servo", "tof", "camera", "fan", "imu"}
 _FIRMWARE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{1,127}$")
 
 
@@ -43,7 +44,7 @@ def validate_firmware_manifest(raw: Any) -> dict[str, Any]:
         version_tuple(str(raw["version"]))
     except ValueError as exc:
         raise FirmwareError(str(exc)) from exc
-    if raw["device_class"] not in DEVICE_CLASSES:
+    if raw["device_class"] not in FIRMWARE_CLASSES:
         raise FirmwareError("device_class 必须是 servo/tof/camera/fan/imu")
     models = raw["models"]
     if not isinstance(models, list) or not models or not all(isinstance(x, str) and x for x in models):

@@ -47,7 +47,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..audio_playback import start_player
 from ..errors import ZeluxError, denied, unsupported
+from . import hardware
 from .base import BaseModule
 
 try:  # 有 httpx 就用（异步、连接复用），没有就退回 urllib + to_thread
@@ -427,6 +429,19 @@ class SkillContext:
     def speak(self, text: str) -> None:
         """排队播报，不阻塞（技能立刻返回，用户马上听到）。"""
         self._mod.schedule_say(str(text))
+
+    def start_player(self, command: list[str]) -> subprocess.Popen:
+        """Start a skill's player using the current hardware topology."""
+        loop = self._mod._loop
+        if loop is None or not loop.is_running() or self._mod._stop_flag.is_set():
+            raise SkillError("播放器已停止")
+        route = asyncio.run_coroutine_threadsafe(hardware.playback_device(self._mod.ctx), loop)
+        try:
+            device = route.result(timeout=SKILL_TIMEOUT)
+        except TimeoutError:
+            route.cancel()
+            raise SkillError("读取扬声器状态超时") from None
+        return start_player(command, device)
 
     # ---------- 网络 ----------
     def http_get(self, url: str, timeout: float = HTTP_TIMEOUT,
@@ -1012,97 +1027,109 @@ class Pipeline:
                     fut.set_result({"engine": "none", "first_ms": None, "skipped": True})
                 continue
             self._speaking = True
-            started = {"done": False}
 
-            def on_start(engine: str, t0: float) -> None:
-                if started["done"]:
-                    return
-                started["done"] = True
+            def on_start(engine: str, t0: float, reason: str | None = None) -> None:
                 payload = {"engine": engine, "first_ms": _ms(t0), "text": text}
-                loop = self.mod._loop
-                if loop is None or loop.is_closed():
-                    return
-                loop.call_soon_threadsafe(_resolve, fut, payload)
+                if reason:
+                    payload["reason"] = reason
+                _resolve(fut, payload)
 
             t0 = _now()
             try:
                 mode = self.capabilities()["tts"]["mode"]
                 if mode == "piper":
-                    await asyncio.to_thread(self._play_piper, text, t0, on_start)
+                    device = await hardware.playback_device(self.mod.ctx)
+                    await self._play_piper(text, t0, on_start, device)
                 elif mode == "edge":
                     await self._play_edge(text, t0, on_start)
                 else:
                     # 没有本地/在线合成：交给 HAL（真机有蜂鸣/功放时能用），再不行就只回文字
-                    ok = False
-                    try:
-                        ok = bool(await self.mod.hal.speak(text))
-                    except Exception:
-                        ok = False
+                    device = await hardware.playback_device(self.mod.ctx)
+                    if device is None:
+                        try:
+                            ok = bool(await self.mod.hal.speak(text))
+                        except Exception:
+                            ok = False
+                    else:
+                        ok = bool(await self.mod.hal.speak(text, playback_device=device))
                     on_start("hal" if ok else "text", t0)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self.log.warning("播报失败：%s", exc)
-                on_start("error", t0)
+                on_start("error", t0, str(exc))
             finally:
                 self._speaking = False
                 if not fut.done():
                     _resolve(fut, {"engine": "none", "first_ms": None})
 
-    def _play_piper(self, text: str, t0: float, on_start) -> None:
+    async def _play_piper(self, text: str, t0: float, on_start, device: str | None) -> None:
         cap = self.capabilities()["tts"]
         model = _newest(self.mod.config.models_dir / "tts", "*.onnx")
         piper = _which("piper")
-        aplay = _which("aplay", "paplay")
-        if not (model and piper and aplay):
-            raise RuntimeError("piper 或 aplay 不见了")
+        player = _which("aplay")
         rate = str(cap.get("rate") or 22050)
+        if player:
+            cmd = [player, "-q", "-r", rate, "-f", "S16_LE", "-t", "raw", "-"]
+        elif device is None and (player := _which("paplay")):
+            cmd = [player, "--raw", f"--rate={rate}", "--format=s16le", "--channels=1"]
+        else:
+            raise RuntimeError("没有能播放合成语音的播放器")
+        if not (model and piper):
+            raise RuntimeError("没找到 piper 或语音模型")
         p1 = subprocess.Popen([piper, "--model", str(model), "--output-raw"],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL)
-        p2 = subprocess.Popen([aplay, "-q", "-r", rate, "-f", "S16_LE", "-t", "raw", "-"],
-                              stdin=p1.stdout, stderr=subprocess.DEVNULL)
-        self._procs += [p1, p2]
+        procs = [p1]
+        self._procs.append(p1)
         try:
+            p2 = start_player(cmd, device, stdin=p1.stdout)
+            procs.append(p2)
+            self._procs.append(p2)
+            p1.stdout.close()
             on_start("piper", t0)          # 管道一通就开始出声，这里算起播
-            assert p1.stdin is not None
-            p1.stdin.write(text.encode("utf-8"))
-            p1.stdin.close()
-            p2.wait(timeout=90)
+
+            def feed():
+                with p1.stdin:
+                    p1.stdin.write(text.encode("utf-8"))
+                return p2.wait(timeout=90)
+
+            if await asyncio.to_thread(feed):
+                raise RuntimeError("语音播放失败")
         finally:
-            for p in (p1, p2):
+            for p in procs:
                 try:
                     p.kill()
+                    p.wait()
                 except Exception:
                     pass
                 if p in self._procs:
                     self._procs.remove(p)
+            p1.stdout.close()
+            p1.stdin.close()
 
     async def _play_edge(self, text: str, t0: float, on_start) -> None:
         import edge_tts  # 探测阶段已经确认装了就走到这里
 
         voice = (self.mod.cfg.get("tts") or {}).get("voice") or "zh-CN-XiaoxiaoNeural"
-        tmp = Path(tempfile.gettempdir()) / f"zelux-tts-{os.getpid()}.mp3"
-        await edge_tts.Communicate(text, voice).save(str(tmp))
-        player = self._player_cmd(tmp)
-        if not player:
-            raise RuntimeError("没有能放 mp3 的播放器（mpv/ffplay）")
-        proc = subprocess.Popen(player, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self._procs.append(proc)
-        try:
-            on_start("edge-tts", t0)
-            await asyncio.to_thread(proc.wait, 90)
-        finally:
+        with tempfile.TemporaryDirectory(prefix="zelux-tts-") as work:
+            tmp = Path(work) / "speech.mp3"
+            await edge_tts.Communicate(text, voice).save(str(tmp))
+            player = self._player_cmd(tmp)
+            if not player:
+                raise RuntimeError("没有能放 mp3 的播放器（mpv/ffplay）")
+            device = await hardware.playback_device(self.mod.ctx)
+            proc = start_player(player, device)
+            self._procs.append(proc)
             try:
+                on_start("edge-tts", t0)
+                if await asyncio.to_thread(proc.wait, 90):
+                    raise RuntimeError("语音播放失败")
+            finally:
                 proc.kill()
-            except Exception:
-                pass
-            if proc in self._procs:
-                self._procs.remove(proc)
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+                await asyncio.to_thread(proc.wait)
+                if proc in self._procs:
+                    self._procs.remove(proc)
 
     def _player_cmd(self, path: Path) -> list[str] | None:
         if _which("mpv"):
@@ -1958,7 +1985,8 @@ class Module(BaseModule):
                                "data": result.get("data"), "display": result.get("display")})
         return {"ok": True, "speech": speech, "source": "skill", "skill": skill.id,
                 "data": result.get("data"), "display": result.get("display"),
-                "latency": bd, "engine": started.get("engine")}
+                "latency": bd, "engine": started.get("engine"),
+                **({"reason": started["reason"]} if "reason" in started else {})}
 
     async def _run_skill(self, skill: Skill, text: str, args: dict) -> dict:
         """单独 try：一个技能炸了不影响别的技能，也不影响这一轮回话。"""
@@ -2162,7 +2190,8 @@ class Module(BaseModule):
         self._last_reply = speech
         self.log_event(f"识图问答 {res['ms']} ms：{speech[:40]}", cat="ai")
         return {"ok": True, "reply": speech, "ms": res["ms"], "model": model,
-                "engine": started.get("engine")}
+                "engine": started.get("engine"),
+                **({"reason": started["reason"]} if "reason" in started else {})}
 
 
 # ---------------------------------------------------------------- 辅助

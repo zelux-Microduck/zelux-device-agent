@@ -23,6 +23,17 @@ def hardware_lock(ctx):
     return owner.hardware_config_lock
 
 
+async def playback_device(ctx) -> str | None:
+    """Resolve media output from the applied topology. None selects system audio."""
+    if getattr(ctx.config, "mode", None) == "sim":
+        return None
+    hardware = ctx.hub.modules.get("hardware")
+    if hardware is None:
+        raise ZeluxError("硬件模块不可用，无法确认当前播放设备", "unavailable")
+    async with hardware_lock(ctx):
+        return await hardware._speaker("playback_device", {})
+
+
 def load_catalog(config):
     installed = Path("/usr/local/lib/zelux/hardware_catalog.py")
     development = Path(__file__).resolve().parents[4] / "zelux-device-image/overlay/usr/local/lib/zelux/hardware_catalog.py"
@@ -295,25 +306,41 @@ class Module(BaseModule):
                 return {"ok": True, "hardware": self.cached}
             raise ZeluxError("不支持的硬件操作", "unsupported")
 
-    async def _speaker(self, op, args):
+    def _speaker_selection(self):
+        """Resolve only the applied HAT and profiles installed on this device."""
+        if getattr(self.config, "mode", None) == "sim":
+            return None, None
+        stored = self._stored()
+        if stored.get("hats") == []:
+            return None, None
         catalog = load_catalog(self.config)
         board = catalog.detect_board(self.boards, self.root)
-        stored = self._stored()
-        hats = stored.get("hats", [])
         profiles = catalog.hat_catalog(self.hats)
-        profile = next((item for item in profiles if item["id"] == "elec-rpi-robot-hat-d1"), {})
-        if getattr(self.config, "mode", None) == "sim" or board["id"] != "orangepi-zero3w":
-            reason = "扬声器运行时目前仅接入 Orange Pi Zero 3W 真机"
-        elif board["state"] not in ("recognized", "acceptance_pending"):
-            reason = board["reason"]
-        elif len(hats) != 1 or hats[0].get("profile_id") != profile.get("id") or not profile.get("speaker"):
-            reason = "请先使用带板载扬声器档案的 D1 HAT"
-        elif hats[0].get("upstream") != {"board_header": "main-40pin", "wiring": "standard"}:
-            reason = "扬声器仅支持 D1 标准插接"
-        elif stored.get("board_fingerprint") != board["fingerprint"]:
-            reason = "主控身份或档案已变化，请重新应用 HAT 拓扑"
-        else:
-            state = hat_speaker.deployment_status(self.root, board["fingerprint"], self.speaker_notification_error)
+        try:
+            catalog.resolve_topology(board, profiles, self._logical(stored))
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ZeluxError(str(exc), "not_ready") from exc
+        if stored.get("board_id") != board["id"] or stored.get("board_fingerprint") != board["fingerprint"]:
+            raise ZeluxError("主控身份或档案已变化，请重新应用 HAT 拓扑", "not_ready")
+        profile_id = stored["hats"][0]["profile_id"]
+        profile = next(item for item in profiles if item["id"] == profile_id)
+        if not profile.get("speaker"):
+            return None, None
+        if not hasattr(catalog, "speaker_driver_id"):
+            raise ZeluxError("请更新设备镜像组件以识别已挂载 HAT 的扬声器驱动", "unavailable")
+        driver_id = catalog.speaker_driver_id(board, profile)
+        if not driver_id:
+            raise ZeluxError("当前主控与 HAT 组合尚无适配的扬声器驱动", "not_ready")
+        state = hat_speaker.deployment_status(self.root, board["fingerprint"], self.speaker_notification_error)
+        return driver_id, state
+
+    async def _speaker(self, op, args):
+        try:
+            driver_id, state = self._speaker_selection()
+            if driver_id is None:
+                if op == "playback_device":
+                    return None
+                raise ZeluxError("请在真机上应用带板载扬声器档案的 HAT", "not_ready")
             if op == "speaker_retry":
                 if not state or state["deployment"] != "error":
                     raise ZeluxError("当前没有需要重试的扬声器部署", "not_ready")
@@ -325,10 +352,28 @@ class Module(BaseModule):
                 if op == "speaker_status":
                     return state
                 raise ZeluxError(state["reason"], "not_ready")
-            return await hat_speaker.command(op, args)
-        if op == "speaker_status":
-            return {"available": False, "reason": reason}
-        raise ZeluxError(reason, "not_ready")
+            speaker = await self.hal.get_speaker(driver_id)
+            if op == "speaker_volume":
+                return await speaker.set_volume(args.get("volume"))
+            if op == "speaker_mute":
+                return await speaker.set_muted(args.get("muted"))
+            if op == "speaker_test":
+                return await speaker.play_test()
+            status = await speaker.status()
+            if op == "speaker_status":
+                return status
+            if not status["available"]:
+                raise ZeluxError(status["reason"], "unavailable")
+            device = speaker.playback_device
+            if not isinstance(device, str) or not device.strip():
+                raise ZeluxError("扬声器驱动未提供播放设备", "unavailable")
+            return device
+        except Exception as exc:
+            if op == "speaker_status":
+                return {"available": False, "reason": str(exc)}
+            if isinstance(exc, ZeluxError):
+                raise
+            raise ZeluxError(str(exc), getattr(exc, "code", "unavailable")) from exc
 
     async def _apply(self, plan):
         catalog = load_catalog(self.config)

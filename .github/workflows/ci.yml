@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: zelux-Microduck/zelux-device-drivers
-          ref: 5f607c32ed9274682cead8bb7c2e3638c68d0690
+          ref: 4f8785fd7e12b55e05ce4d6c8ad3008dde9824af
           path: zelux-device-drivers
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -30,7 +30,7 @@ jobs:
         with:
           repository: zelux-Microduck/zelux-device-image
           token: ${{ secrets.ZELUX_CI_READ_TOKEN || github.token }}
-          ref: feedb22f65266fa2d13b34423e2efb18194b85a6
+          ref: 305ddf88a143bb9fd26fc71b7632941e85c5c742
           path: zelux-device-image
           persist-credentials: false
       - uses: actions/setup-python@v5

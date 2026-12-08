@@ -20,7 +20,7 @@ from typing import Any
 from .protocol import (DRIVER_API_SUPPORTED, DRIVER_API_VERSION, satisfies,
                        version_tuple)
 
-DEVICE_CLASSES = {"servo", "tof", "camera", "fan", "imu"}
+DEVICE_CLASSES = {"servo", "tof", "camera", "fan", "imu", "speaker"}
 _DRIVER_ID = re.compile(r"^zelux\.[a-z0-9_-]+\.[a-z0-9_.-]+$")
 _KEY_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 MAX_PACKAGE_BYTES = 64 * 1024 * 1024
@@ -70,7 +70,7 @@ def validate_manifest(raw: Any, *, agent_version: str) -> dict[str, Any]:
     except ValueError as exc:
         raise ManifestError(str(exc)) from exc
     if raw["device_class"] not in DEVICE_CLASSES:
-        raise ManifestError("device_class 必须是 servo/tof/camera/fan/imu")
+        raise ManifestError("不支持的驱动设备类型：" + str(raw["device_class"]))
     try:
         driver_api_ok = satisfies(DRIVER_API_VERSION, str(raw["driver_api"]))
         agent_ok = satisfies(agent_version, str(raw["agent"]))
@@ -214,6 +214,8 @@ class DriverRegistry:
         try:
             raw = json.loads(self.selection_path.read_text("utf-8"))
             for device_class, driver_id in raw.items():
+                if device_class == "speaker":
+                    continue  # The applied HAT owns speaker selection.
                 candidate = self._available.get(driver_id)
                 if candidate and candidate.device_class == device_class:
                     self._active[device_class] = candidate
@@ -331,6 +333,8 @@ class DriverRegistry:
                 "driver": driver.id, "health": health, "destructive": False}
 
     def select(self, device_class: str, driver_id: str) -> dict[str, Any]:
+        if device_class == "speaker":
+            raise ManifestError("扬声器驱动由已挂载的 HAT 决定")
         candidate = self._available.get(driver_id)
         if not candidate:
             raise ManifestError("驱动尚未安装或没有可执行实现")

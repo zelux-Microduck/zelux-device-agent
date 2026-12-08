@@ -5,11 +5,12 @@ import asyncio
 import json
 import logging
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
+from zeluxd.errors import ZeluxError
 from zeluxd.hal import load_driver_selection
 from zeluxd.hal.radxa import DEFAULT_DRIVER_IDS, RadxaHal
 
@@ -68,6 +69,30 @@ class HalSelectionTests(unittest.TestCase):
         self.assertIsNone(report["version"])
         self.assertIsNone(report["error"])
         self.assertEqual(report["metadata_error"], "catalog offline")
+
+    def test_hat_speaker_driver_is_lazy_and_missing_driver_is_reported(self):
+        speaker = SimpleNamespace(start=AsyncMock(), stop=AsyncMock())
+        made = []
+
+        def factory(driver_id, *_args, **_kwargs):
+            made.append(driver_id)
+            if driver_id == "speaker.missing":
+                raise KeyError(driver_id)
+            return speaker if driver_id == "speaker.test" else _Part(driver_id)
+
+        async def run():
+            hal = RadxaHal(_ctx(), factory=factory)
+            self.assertNotIn("speaker.test", made)
+            with self.assertRaisesRegex(ZeluxError, "无法加载扬声器驱动"):
+                await hal.get_speaker("speaker.missing")
+            self.assertIs(await hal.get_speaker("speaker.test"), speaker)
+            self.assertIs(await hal.get_speaker("speaker.test"), speaker)
+            self.assertEqual(made.count("speaker.test"), 1)
+            speaker.start.assert_awaited_once()
+            await hal.stop()
+            speaker.stop.assert_awaited_once()
+
+        asyncio.run(run())
 
     def test_registered_metadata_still_reports_version(self):
         descriptor = SimpleNamespace(version="3.2.1")

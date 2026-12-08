@@ -1,17 +1,13 @@
 import copy
-import io
 import json
-import struct
 import tempfile
 import unittest
-import wave
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from zeluxd.errors import ZeluxError
-from zeluxd.modules.hardware import Module, load_catalog, atomic_json
-from zeluxd.modules import hat_speaker
+from zeluxd.modules.hardware import Module, load_catalog, atomic_json, playback_device
 
 
 class Driver:
@@ -37,26 +33,6 @@ class Driver:
         return {"ok": True}
 
 
-class SpeakerWaveformTests(unittest.TestCase):
-    def test_audible_stepped_stereo_chime(self):
-        with wave.open(io.BytesIO(hat_speaker.test_tone())) as wav:
-            self.assertEqual((wav.getframerate(), wav.getsampwidth(), wav.getnchannels()), (48000, 2, 2))
-            self.assertEqual(wav.getnframes(), 65280)  # 1.36 seconds including pauses
-            frames = list(struct.iter_unpack("<hh", wav.readframes(wav.getnframes())))
-        self.assertTrue(all(left == right for left, right in frames))
-        right = [sample for _, sample in frames]  # J1 is connected to the right amplifier.
-        self.assertFalse(any(right[:4800]))
-        offset = 4800
-        for peak in (2621, 4587, 6553):
-            note = right[offset:offset + 15360]
-            self.assertAlmostEqual(max(map(abs, note)), peak, delta=1)
-            self.assertEqual((note[0], note[-1]), (0, 0))
-            self.assertLessEqual(max(map(abs, note[:240])), peak / 2 + 1)
-            self.assertLessEqual(max(map(abs, note[-240:])), peak / 2 + 1)
-            self.assertFalse(any(right[offset + 15360:offset + 20160]))
-            offset += 20160
-
-
 class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -66,8 +42,11 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         tree.mkdir(parents=True)
         (tree / "compatible").write_bytes(b"xunlong,orangepi-zero3w\0arm,sun60iw2p1\0")
         self.driver = Driver()
+        self.speaker = SimpleNamespace(
+            playback_device="plughw:CARD=test,DEV=1", status=AsyncMock(return_value={"available": True}),
+            set_volume=AsyncMock(), set_muted=AsyncMock(), play_test=AsyncMock())
         self.ctx = SimpleNamespace(config=SimpleNamespace(state_dir=self.root / "state", hardware_root=self.root),
-            hal=SimpleNamespace(fan=self.driver), hub=SimpleNamespace(modules={}))
+            hal=SimpleNamespace(fan=self.driver, get_speaker=AsyncMock(return_value=self.speaker)), hub=SimpleNamespace(modules={}))
         self.module = Module(self.ctx)
         self.ctx.hub.modules["hardware"] = self.module
         self.topology = {"schema": "zelux.hardware-topology/v1", "hats": [{"id": "hat-1", "profile_id": "elec-rpi-robot-hat-d1",
@@ -84,7 +63,7 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         return await self.module.cmd("apply", {"token": preview["token"], "confirm": True})
 
     def install_speaker_profile(self):
-        # The pinned CI image predates speaker support. Use a local D1 speaker profile.
+        # Existing v3 profiles have no runtime driver ID field.
         self.module.hats = self.root / "hats"
         profile_path = self.module.hats / "elec-rpi-robot-hat-d1.json"
         profile = {"schema": "zelux.hat-profile/v1", "id": "elec-rpi-robot-hat-d1",
@@ -98,21 +77,34 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
     async def test_speaker_requires_applied_d1_and_same_board(self):
         self.install_speaker_profile()
         request = {"topology": {**self.topology, "bindings": []}}
-        with patch.object(hat_speaker, "command", new_callable=AsyncMock) as command:
-            result = await self.module.cmd("speaker_status", {})
-            self.assertFalse(result["speaker"]["available"])
-            command.assert_not_called()
-            await self.commit(request)
-            command.return_value = {"available": True}
-            response = await self.module.cmd("speaker_status", {})
-            self.assertTrue(response["speaker"]["available"])
-            command.assert_awaited_once_with("speaker_status", {})
-            stored = self.module._stored()
-            stored["board_fingerprint"] = "different-board"
-            atomic_json(self.module.path, stored)
-            with self.assertRaisesRegex(ZeluxError, "主控身份或档案已变化"):
-                await self.module.cmd("speaker_test", {})
-            self.assertEqual(command.await_count, 1)
+        await self.module.cmd("save_draft", {"request": request})
+        self.assertIsNone(await playback_device(self.ctx))
+        self.assertFalse((await self.module.cmd("speaker_status", {}))["speaker"]["available"])
+        self.ctx.hal.get_speaker.assert_not_called()
+
+        await self.commit(request)
+        self.assertTrue((await self.module.cmd("speaker_status", {}))["speaker"]["available"])
+        self.ctx.hal.get_speaker.assert_awaited_once_with("zelux.speaker.aic3104")
+        self.speaker.status.return_value.update(muted=True, can_test=False)
+        self.assertEqual(await playback_device(self.ctx), self.speaker.playback_device)
+        await self.module.cmd("speaker_volume", {"volume": 30})
+        self.speaker.set_volume.assert_awaited_once_with(30)
+        await self.module.cmd("speaker_mute", {"muted": True})
+        self.speaker.set_muted.assert_awaited_once_with(True)
+        await self.module.cmd("speaker_test", {})
+        self.speaker.play_test.assert_awaited_once_with()
+
+        self.ctx.config.mode = "sim"
+        self.assertIsNone(await playback_device(self.ctx))
+        self.ctx.config.mode = "linux"
+        stored = self.module._stored()
+        stored["board_fingerprint"] = "different-board"
+        atomic_json(self.module.path, stored)
+        with self.assertRaisesRegex(ZeluxError, "主控身份或档案已变化"):
+            await self.module.cmd("speaker_test", {})
+        with self.assertRaisesRegex(ZeluxError, "主控身份或档案已变化"):
+            await playback_device(self.ctx)
+        self.speaker.play_test.assert_awaited_once_with()
 
     async def test_applied_hat_notifies_deployment_and_reads_boot_status(self):
         self.install_speaker_profile()
@@ -131,37 +123,38 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         await self.commit(topology)
         self.assertEqual(trigger.read_bytes(), b"1")
         fingerprint = self.module._stored()["board_fingerprint"]
-        with patch.object(hat_speaker, "command", new_callable=AsyncMock) as mixer:
-            status = await self.module.cmd("speaker_status", {})
-            self.assertEqual(status["speaker"]["deployment"], "queued")
-            for phase in ("preparing", "reboot_required", "error"):
-                atomic_json(runtime / "status.json", {"state": phase, "board_fingerprint": fingerprint,
-                                                      "detail": "matching headers missing"})
-                state = (await self.module.cmd("speaker_status", {}))["speaker"]
-                self.assertEqual(state["deployment"], phase)
-                self.assertFalse(state["available"])
-                with self.assertRaises(ZeluxError):
-                    await self.module.cmd("speaker_test", {})
-            self.assertIn("matching headers missing", state["reason"])
-            original = self.module.path.read_bytes()
-            trigger.write_bytes(b"")
-            retry = await self.module.cmd("speaker_retry", {})
-            self.assertEqual(retry["speaker"]["deployment"], "queued")
-            self.assertEqual(trigger.read_bytes(), b"1")
-            self.assertEqual(self.module.path.read_bytes(), original)
-            atomic_json(runtime / "status.json", {"state": "ready", "board_fingerprint": "another-board"})
-            self.assertEqual((await self.module.cmd("speaker_status", {}))["speaker"]["deployment"], "queued")
+        status = await self.module.cmd("speaker_status", {})
+        self.assertEqual(status["speaker"]["deployment"], "queued")
+        for phase in ("preparing", "reboot_required", "error"):
+            atomic_json(runtime / "status.json", {"state": phase, "board_fingerprint": fingerprint,
+                                                  "detail": "matching headers missing"})
+            state = (await self.module.cmd("speaker_status", {}))["speaker"]
+            self.assertEqual(state["deployment"], phase)
+            self.assertFalse(state["available"])
             with self.assertRaises(ZeluxError):
-                await self.module.cmd("speaker_retry", {})
-            mixer.assert_not_called()
-            atomic_json(runtime / "status.json", {"state": "ready", "board_fingerprint": fingerprint})
-            mixer.return_value = {"available": True}
-            self.assertTrue((await self.module.cmd("speaker_status", {}))["speaker"]["available"])
-            mixer.assert_awaited_once_with("speaker_status", {})
+                await self.module.cmd("speaker_test", {})
+            with self.assertRaises(ZeluxError):
+                await playback_device(self.ctx)
+        self.assertIn("matching headers missing", state["reason"])
+        original = self.module.path.read_bytes()
+        trigger.write_bytes(b"")
+        retry = await self.module.cmd("speaker_retry", {})
+        self.assertEqual(retry["speaker"]["deployment"], "queued")
+        self.assertEqual(trigger.read_bytes(), b"1")
+        self.assertEqual(self.module.path.read_bytes(), original)
+        atomic_json(runtime / "status.json", {"state": "ready", "board_fingerprint": "another-board"})
+        self.assertEqual((await self.module.cmd("speaker_status", {}))["speaker"]["deployment"], "queued")
+        with self.assertRaises(ZeluxError):
+            await self.module.cmd("speaker_retry", {})
+        self.ctx.hal.get_speaker.assert_not_called()
+        atomic_json(runtime / "status.json", {"state": "ready", "board_fingerprint": fingerprint})
+        self.assertTrue((await self.module.cmd("speaker_status", {}))["speaker"]["available"])
+        self.assertEqual(await playback_device(self.ctx), self.speaker.playback_device)
 
         trigger.write_bytes(b"")
         await self.commit({"topology": {**self.topology, "hats": [], "bindings": []}})
         self.assertEqual(trigger.read_bytes(), b"1")
+        self.assertIsNone(await playback_device(self.ctx))
         with self.assertRaises(ZeluxError):
             await self.module.cmd("speaker_retry", {})
 
@@ -172,42 +165,30 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
             "version": 2, "model": "D1", "connectors": {},
         })
         await self.commit({"topology": {**self.topology, "bindings": []}})
-        with patch.object(hat_speaker, "command", new_callable=AsyncMock) as command:
-            result = await self.module.cmd("speaker_status", {})
-            self.assertFalse(result["speaker"]["available"])
-            with self.assertRaisesRegex(ZeluxError, "带板载扬声器档案"):
-                await self.module.cmd("speaker_test", {})
-            command.assert_not_called()
+        result = await self.module.cmd("speaker_status", {})
+        self.assertFalse(result["speaker"]["available"])
+        with self.assertRaisesRegex(ZeluxError, "带板载扬声器档案"):
+            await self.module.cmd("speaker_test", {})
+        self.assertIsNone(await playback_device(self.ctx))
+        self.ctx.hal.get_speaker.assert_not_called()
 
-    async def test_speaker_mixer_and_test_tone(self):
-        values = {hat_speaker.PCM: "127,127", hat_speaker.LINE_DAC: "118,118",
-                  hat_speaker.LINE_SWITCH: "on,on"}
+    async def test_unavailable_selected_output_never_uses_system_default(self):
+        self.install_speaker_profile()
+        await self.commit({"topology": {**self.topology, "bindings": []}})
+        self.speaker.status.return_value = {"available": False, "reason": "声卡不存在"}
+        with self.assertRaisesRegex(ZeluxError, "声卡不存在"):
+            await playback_device(self.ctx)
 
-        async def alsa(*args, **kwargs):
-            if args[0] == "aplay":
-                self.assertEqual(args[-1], "plughw:CARD=aic3104,DEV=0")
-                self.assertTrue(kwargs["audio"].startswith(b"RIFF"))
-                return ""
-            self.assertEqual(args[:3], ("amixer", "-c", "aic3104"))
-            name = args[4].removeprefix("name=")
-            if args[3] == "cset":
-                values[name] = args[5]
-            return f"  : values={values[name]}\n"
+        self.ctx.hal.get_speaker.side_effect = ZeluxError("请更新设备驱动包", "unavailable")
+        self.assertFalse((await self.module.cmd("speaker_status", {}))["speaker"]["available"])
+        with self.assertRaisesRegex(ZeluxError, "请更新设备驱动包"):
+            await playback_device(self.ctx)
 
-        with patch.object(hat_speaker, "alsa", side_effect=alsa):
-            state = await hat_speaker.command("speaker_volume", {"volume": 50})
-            self.assertEqual(state["volume"], 50)
-            self.assertTrue(state["can_test"])
-            muted = await hat_speaker.command("speaker_volume", {"volume": 0})
-            self.assertTrue(muted["muted"])
-            self.assertEqual(muted["volume"], 50)
-            with self.assertRaisesRegex(ZeluxError, "取消静音"):
-                await hat_speaker.command("speaker_test", {})
-            await hat_speaker.command("speaker_mute", {"muted": False})
-            self.assertTrue((await hat_speaker.command("speaker_test", {}))["test_played"])
-            self.assertEqual(values[hat_speaker.LINE_DAC], "118,118")
-            with self.assertRaises(ZeluxError):
-                await hat_speaker.command("speaker_volume", {"volume": True})
+        legacy_catalog = load_catalog(self.ctx.config)
+        del legacy_catalog.speaker_driver_id
+        with patch("zeluxd.modules.hardware.load_catalog", return_value=legacy_catalog):
+            with self.assertRaisesRegex(ZeluxError, "更新设备镜像组件"):
+                await playback_device(self.ctx)
 
     async def test_read_only_preview_then_create_disabled_and_explicit_enable_guard(self):
         status = await self.module.cmd("status", {})

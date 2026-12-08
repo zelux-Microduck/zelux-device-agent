@@ -19,10 +19,12 @@ import os
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
 from .base import JOINT_IDS, Hal
+from ..errors import ZeluxError
 from ..servo_mapping import mirror_leg_id
 from ..robotd_motion import RobotdMotion
 try:
@@ -62,6 +64,7 @@ class RadxaHal(Hal):
         super().__init__(ctx)
         self._selection = dict(selection or {})
         self._factory = factory if factory is not None else create_driver
+        self._speakers = {}
         self.driver_report: dict[str, dict] = {}
         self.servo = self._construct("servo")
         self.imu = self._construct("imu")
@@ -74,6 +77,19 @@ class RadxaHal(Hal):
         self._robot_motion = RobotdMotion(getattr(ctx.config, "robotd_socket", "/run/robotd.sock"))
         self._tasks: list[asyncio.Task] = []
         self._intent = {"vx": 0.0, "vy": 0.0, "wz": 0.0, "ts": 0.0}
+
+    async def get_speaker(self, driver_id: str):
+        if driver_id in self._speakers:
+            return self._speakers[driver_id]
+        if self._factory is None:
+            raise ZeluxError("扬声器驱动包未安装，请更新设备驱动包", "unavailable")
+        try:
+            speaker = self._factory(driver_id, self.ctx)
+            await speaker.start()
+        except Exception as exc:
+            raise ZeluxError(f"无法加载扬声器驱动 {driver_id}，请检查设备驱动包：{exc}", "unavailable") from exc
+        self._speakers[driver_id] = speaker
+        return speaker
 
     def _args(self, kind: str) -> tuple[tuple, dict]:
         if kind == "tof":
@@ -168,13 +184,14 @@ class RadxaHal(Hal):
         await self._robot_motion.close()
         for t in self._tasks:
             t.cancel()
-        for part in (self.servo, self.imu, self.tof, self.fan, self.camera):
+        for part in (self.servo, self.imu, self.tof, self.fan, self.camera, *self._speakers.values()):
             if part is None:
                 continue
             try:
                 await part.stop()
             except Exception:
                 pass
+        self._speakers.clear()
 
     def info(self) -> dict:
         return {"backend": self.backend,
@@ -402,15 +419,33 @@ class RadxaHal(Hal):
             sock.close()
         return None
 
-    async def speak(self, text: str) -> bool:
-        """最小可用 TTS：有 piper/espeak 就本地合成。语音主链路在 modules/ai.py，这里只兜底。"""
-        if shutil.which("espeak-ng") or shutil.which("espeak"):
-            exe = shutil.which("espeak-ng") or shutil.which("espeak")
+    async def speak(self, text: str, *, playback_device: str | None = None) -> bool:
+        """Fall back to espeak, directing its WAV to the selected PCM when mounted."""
+        exe = shutil.which("espeak-ng") or shutil.which("espeak")
+        if not exe:
+            return False
+
+        async def run(*args, stdin=None, stdout=subprocess.DEVNULL):
+            proc = await asyncio.create_subprocess_exec(*args, stdin=stdin, stdout=stdout,
+                                                        stderr=subprocess.DEVNULL)
             try:
-                proc = await asyncio.create_subprocess_exec(exe, "-v", "zh", text,
-                                                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                await asyncio.wait_for(proc.wait(), timeout=10)
-                return proc.returncode == 0
-            except Exception:
+                return await asyncio.wait_for(proc.wait(), timeout=10) == 0
+            finally:
+                if proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+
+        try:
+            if playback_device is None:
+                return await run(exe, "-v", "zh", "--", text)
+            with tempfile.TemporaryFile() as wav:
+                if not await run(exe, "--stdout", "-v", "zh", "--", text, stdout=wav):
+                    raise RuntimeError("espeak 合成失败")
+                wav.seek(0)
+                if not await run("aplay", "-q", "-D", playback_device, stdin=wav):
+                    raise RuntimeError(f"无法向所选扬声器播放语音（{playback_device}）")
+            return True
+        except (OSError, TimeoutError) as exc:
+            if playback_device is None:
                 return False
-        return False
+            raise RuntimeError(f"扬声器语音播放失败（{playback_device}）：{exc}") from exc

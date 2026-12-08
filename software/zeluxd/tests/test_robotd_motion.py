@@ -314,6 +314,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         hal = object.__new__(RadxaHal)
         hal._robot_motion = SimpleNamespace(close=AsyncMock())
         hal._tasks = []
+        hal._speakers = {}
         hal.servo = hal.imu = hal.tof = hal.fan = hal.camera = None
         await hal.stop()
         hal._robot_motion.close.assert_awaited_once()

@@ -104,6 +104,17 @@ class DriverRegistryTests(unittest.TestCase):
             self.assertEqual(registry.state()["pending"]["tof"], candidate.id)
             self.assertEqual(registry.get("tof")["id"], "zelux.sim.tof")
 
+    def test_speaker_driver_is_selected_only_by_the_applied_hat(self):
+        manifest = {**self.package_manifest(), "id": "zelux.speaker.example", "device_class": "speaker"}
+        self.assertEqual(validate_manifest(manifest, agent_version="1.0.0")["device_class"], "speaker")
+        with TemporaryDirectory() as temp:
+            state = Path(temp)
+            (state / "selection.json").write_text('{"speaker": "zelux.speaker.aic3104"}')
+            registry = DriverRegistry("radxa", _Hal(), state_dir=state)
+            self.assertIsNone(registry.get("speaker"))
+            with self.assertRaisesRegex(ManifestError, "HAT"):
+                registry.select("speaker", "zelux.speaker.aic3104")
+
     def test_manifest_validation(self):
         manifest = {
             "schema": "zelux.driver-manifest/v1",

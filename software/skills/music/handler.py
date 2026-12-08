@@ -90,10 +90,6 @@ class _Player:
                 index = (self.index + 1) % len(self.queue) if self.index >= 0 else 0
             index %= len(self.queue)
             self._spawn(index)
-            self.stopped = False
-            self.paused = False
-            self.index = index
-            self.track = self.queue[index]
             return self.track.stem
 
     def next(self) -> str:
@@ -114,6 +110,9 @@ class _Player:
 
     def _spawn(self, index: int) -> None:
         self._kill()
+        self.stopped = True
+        self.paused = False
+        self.track = None
         path = self.queue[index]
         if self.mode == "mpv":
             try:
@@ -129,28 +128,34 @@ class _Player:
             if path.suffix.lower() != ".wav":
                 raise _NoPlayer()
             cmd = ["aplay", "-q", str(path)]
-        self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.proc = self.ctx.start_player(cmd)
+        self.stopped = False
+        self.index = index
+        self.track = path
         threading.Thread(target=self._watch, args=(self.proc,), daemon=True).start()
 
     def _watch(self, proc: subprocess.Popen) -> None:
         """一首放完自动下一首。被用户切掉的不算（proc 已经换人了）。"""
         try:
-            proc.wait()
+            code = proc.wait()
         except Exception:
-            pass
+            code = -1
         with self._lock:
             if self.proc is not proc or self.stopped or self.paused:
                 return
             self.proc = None
+            if code:
+                self.stopped = True
+                self.track = None
+                self.ctx.log(f"播放器退出（{code}），已停止播放", level="warning")
+                return
             nxt = (self.index + 1) % len(self.queue) if self.queue else -1
             if nxt < 0:
                 return
             try:
                 self._spawn(nxt)
-                self.index = nxt
-                self.track = self.queue[nxt]
-            except Exception:
-                pass
+            except Exception as exc:
+                self.ctx.log(f"下一首播放失败：{exc}", level="warning")
 
     def _kill(self) -> None:
         proc, self.proc = self.proc, None
@@ -162,6 +167,7 @@ class _Player:
         except Exception:
             try:
                 proc.kill()
+                proc.wait()
             except Exception:
                 pass
 

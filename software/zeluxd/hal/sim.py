@@ -277,7 +277,7 @@ class SimHal(Hal):
     def camera_stream_url(self) -> str | None:
         return None
 
-    async def speak(self, text: str) -> bool:
+    async def speak(self, text: str, *, playback_device: str | None = None) -> bool:
         self.log.info("模拟 TTS：%s", text)
         await asyncio.sleep(0.2)
         return True

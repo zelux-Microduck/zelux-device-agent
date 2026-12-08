@@ -11,7 +11,7 @@ from __future__ import annotations
 import abc
 from typing import Any
 
-from ..errors import hardware
+from ..errors import ZeluxError, hardware
 
 # 15 颗舵机的总线 ID（与官方 microduck 一致：右腿 10–14、左腿 20–24、头颈 30–34）
 JOINT_IDS = [10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 31, 32, 33, 34]
@@ -76,13 +76,17 @@ class Hal(abc.ABC):
         return None
 
     # ---------- 视觉 / 音频 ----------
+    async def get_speaker(self, driver_id: str):
+        """Load the driver requested by the applied HAT profile."""
+        raise ZeluxError("当前硬件后端没有扬声器驱动", "unavailable")
+
     async def camera_snapshot(self, path: str) -> bool:
         return False
 
     def camera_stream_url(self) -> str | None:
         return None
 
-    async def speak(self, text: str) -> bool:
+    async def speak(self, text: str, *, playback_device: str | None = None) -> bool:
         return False
 
     # ---------- 运动意图（实时层接口） ----------
