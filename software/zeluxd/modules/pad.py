@@ -104,6 +104,8 @@ class Module(BaseModule):
 
         # 输入状态（state() 只读这几个字段，不做 I/O）
         self._axes = {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0}
+        self._mouth_target = self._mouth_sent = 0.0
+        self._mouth_lock = asyncio.Lock()
         self._hat = {"x": 0, "y": 0}
         self._pressed: set[str] = set()
         self._virtual_keys: dict[str, str | None] = {}
@@ -144,6 +146,7 @@ class Module(BaseModule):
             self._hold_task = None
         await super().stop()
         await self._close_device()
+        self._mouth_target = 0.0
         await self._send_speed(0.0, 0.0, 0.0)
 
     # ------------------------------------------------------------------ 状态
@@ -253,6 +256,9 @@ class Module(BaseModule):
             self._dropped += 1
             return {"accepted": False, "dropped": True, "seq": self._seq}
 
+        triggers = (args.get("lt", 0.0), args.get("rt", 0.0))
+        if any(type(v) not in (int, float) or not 0 <= v <= 1 for v in triggers):
+            raise denied("扳机 lt、rt 必须是 0 到 1 的数值")
         self._seq = seq
         self._source = "virtual"
         self._virtual_at = time.monotonic()
@@ -276,6 +282,7 @@ class Module(BaseModule):
             self._target = (0.0, 0.0, 0.0)
             return {"accepted": False, "reason": self._note or "请先启动策略", "seq": seq}
         self._armed = True
+        self._mouth_target = max(triggers)
 
         # Linux 摇杆往上推是负值，映射成"往前开是正 vx"
         vx = -self._shape(ly) * self._limits["vx"]
@@ -339,6 +346,7 @@ class Module(BaseModule):
             # must still let WebSocket disconnect cleanup find and retire this owner.
             self._drive_state = "exiting"
             self._armed = False
+            self._mouth_target = 0.0
             self._set_target(0.0, 0.0, 0.0)
             self._applied = (0.0, 0.0, 0.0)
             await self._send_speed(0.0, 0.0, 0.0)
@@ -386,6 +394,7 @@ class Module(BaseModule):
             if not policy_only:
                 self._seq = -1
             self._armed = False
+            self._mouth_target = 0.0
             self._set_target(0.0, 0.0, 0.0)
             await self._send_speed(0.0, 0.0, 0.0)
             if self._drive_generation != enabling_generation or self._drive_owner != owner:
@@ -422,6 +431,7 @@ class Module(BaseModule):
                 self._drive_owner = owner
                 self._armed = False
                 self._drive_state = "owned"
+                self._mouth_target = 0.0
                 self._set_target(0.0, 0.0, 0.0)
                 return {"armed": False, "drive_state": "owned", "policy_changed": False,
                         "lease_generation": self._drive_generation}
@@ -476,6 +486,7 @@ class Module(BaseModule):
         self._drive_owner = None
         self._armed = False
         self._drive_state = "inhibited"
+        self._mouth_target = 0.0
         self._moving = False
         self._applied = (0.0, 0.0, 0.0)
         self._set_target(0.0, 0.0, 0.0)
@@ -803,6 +814,7 @@ class Module(BaseModule):
             if self._armed and self._last_sticks and now - self._last_sticks > HEARTBEAT_S:
                 # 心跳失联停车：页面卡死、WiFi 掉线、手指滑出浏览器都靠这一条兜住
                 self._set_target(0.0, 0.0, 0.0)
+                self._mouth_target = 0.0
                 self._applied = (0.0, 0.0, 0.0)
                 self._moving = False          # 必须落回去，否则下一轮又进这个分支，空转饿死事件循环
                 self._last_sticks = 0.0  # Clear stale-input marker, not ownership or policy authority.
@@ -839,6 +851,31 @@ class Module(BaseModule):
                 return
             self._speed_send_failed(f"速度指令失败：{exc}；可退出驾驶，断线或拒绝后需重新启用")
             self.log_event(f"速度指令失败：{exc}", level="error", cat="pad")
+        if generation == self._drive_generation:
+            await self._flush_mouth()
+
+    async def _flush_mouth(self) -> None:
+        if self._mouth_target == self._mouth_sent:
+            return
+        async with self._mouth_lock:
+            if (not self._armed or self._source != "virtual" or not self._last_sticks
+                    or time.monotonic() - self._last_sticks > HEARTBEAT_S):
+                self._mouth_target = 0.0
+            opening = self._mouth_target
+            if opening == self._mouth_sent:
+                return
+            generation = self._drive_generation
+            self._mouth_sent = None  # A missing acknowledgement can still mean it was delivered.
+            try:
+                async with asyncio.timeout(0.2):
+                    await self.hal.drive_mouth(opening)
+            except Exception as exc:
+                if generation == self._drive_generation:
+                    self._mouth_target = 0.0
+                    self._note = f"嘴部指令未确认，已清除扳机输入：{exc}"
+                    self.log_event(self._note, level="warning", cat="pad")
+            else:
+                self._mouth_sent = opening
 
     def _speed_send_failed(self, reason: str) -> None:
         # Transport delivery and page ownership are separate. Drop this intent,
@@ -847,6 +884,7 @@ class Module(BaseModule):
         # deadman remains responsible for clearing any previously delivered speed.
         self._target = (0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
+        self._mouth_target = 0.0
         self._moving = False
         self._dirty = False
         self._note = reason

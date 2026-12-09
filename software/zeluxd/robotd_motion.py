@@ -47,13 +47,14 @@ class RobotdMotion:
                 raise RuntimeError('missing robotd result')
             if result.get('accepted') is False:
                 raise RobotdRefused(result.get('reason') or 'robotd refused request')
-            if method in ('robot.stop', 'robot.park', 'robot.enable', 'robot.move', 'robot.relax',
+            if method in ('robot.stop', 'robot.park', 'robot.enable', 'robot.move', 'robot.mouth', 'robot.relax',
                           'robot.driverSession', 'robot.do') and result.get('accepted') is not True:
                 raise RuntimeError('robotd did not acknowledge control request')
             return result
 
     async def call(self, method, params=None):
         epoch = self._epoch
+        writer = self._drive_writer
         async def exchange_temporary():
             reader, writer = await asyncio.open_unix_connection(self.path, limit=65536)
             try:
@@ -66,8 +67,10 @@ class RobotdMotion:
                     pass
         async def exchange_session():
             async with self._drive_rpc_lock:
-                if method in ('robot.move', 'robot.stop') and epoch != self._epoch:
+                if method in ('robot.move', 'robot.stop', 'robot.mouth') and epoch != self._epoch:
                     raise RuntimeError('运动请求已被新的控制操作取代')
+                if method == 'robot.mouth' and self._drive_writer is not writer:
+                    raise RuntimeError('嘴部请求的驾驶连接已被替换')
                 if self._drive_reader is None or self._drive_writer is None:
                     raise RuntimeError('robotd driver session disconnected')
                 try:
@@ -81,14 +84,16 @@ class RobotdMotion:
                     # A missed velocity acknowledgement is not a disconnected socket.
                     # The next serialized RPC skips late responses using request IDs.
                     # Never replay a stale velocity or reacquire a driver lease here.
-                    if method not in ('robot.move', 'robot.stop'):
+                    if method not in ('robot.move', 'robot.stop', 'robot.mouth'):
                         await self._close_driver_session()
                     raise
                 except BaseException:
                     await self._close_driver_session()
                     raise
-        if self._drive_writer is not None:
+        if writer is not None:
             return await asyncio.wait_for(exchange_session(), 1.0)
+        if method == 'robot.mouth':
+            raise RuntimeError('嘴部控制需要现有的驾驶连接')
         return await asyncio.wait_for(exchange_temporary(), 1.0)
 
     async def _begin_driver_session(self):
@@ -171,6 +176,9 @@ class RobotdMotion:
                 # Robotd binds this lease to this socket peer; retain one connection through
                 # control, including failures after the lease is granted.
                 await self._begin_driver_session()
+                if epoch != self._epoch:
+                    raise RuntimeError('驾驶请求已被新的控制操作取代')
+                await self.call('robot.mouth', {'open': 0.0})
                 await self.call('robot.stop')
                 if epoch != self._epoch:
                     raise RuntimeError('驾驶请求已被急停取消，请重新确认')
@@ -274,6 +282,23 @@ class RobotdMotion:
             raise RuntimeError(
                 f'等待 robotd 确认策略{"启用" if expected else "关闭"}超时（当前={actual}）'
             ) from exc
+
+    async def mouth(self, opening):
+        if type(opening) not in (int, float) or not math.isfinite(opening) or not 0 <= opening <= 1:
+            raise ValueError('invalid mouth opening')
+        if not self.enabled or self._drive_writer is None:
+            if opening == 0:
+                return  # An inactive socket cannot own an opening; next enable resets it.
+            raise RuntimeError('请先点击开始走，才能用扳机张嘴')
+        writer, epoch = self._drive_writer, self._epoch
+        try:
+            await self.call('robot.mouth', {'open': opening})
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            # A close can be the last frame before the web owner leaves. Do not
+            # leave an unconfirmed open intent driving on an orphaned socket.
+            if opening == 0 and writer is self._drive_writer and epoch == self._epoch:
+                await self._close_driver_session()
+            raise
 
     async def move(self, vx, vy, wz):
         if not all(type(v) in (int, float) and math.isfinite(v) for v in (vx, vy, wz)):

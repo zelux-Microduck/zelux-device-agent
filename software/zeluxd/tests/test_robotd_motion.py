@@ -12,6 +12,103 @@ from zeluxd.hub import Hub
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_virtual_triggers_share_one_opening_and_release_independently_of_speed(self):
+        pad = self.session_pad()
+        pad._drive_owner, pad._armed, pad._axes = 'web', True, {}
+        pad._drive_state = 'ready'
+        pad.hal = SimpleNamespace(move=AsyncMock(), drive_mouth=AsyncMock())
+        owner = {'_client_session': 'web', 'lease_generation': 0}
+        pad._send_speed = Pad._send_speed.__get__(pad)
+        for i, triggers in enumerate([{'lt': .6, 'rt': 1}, {'lt': .6, 'rt': 1},
+                                      {'lt': .6}, {'lt': .6, 'rt': .2}, {}]):
+            self.assertTrue((await pad.cmd('sticks', {**owner, 'seq': i, **triggers}))['accepted'])
+            await pad._send_speed(0, 0, 0)
+            if i == 0:
+                await pad.cmd('stop', owner)  # Releasing the velocity stick keeps a held trigger.
+        self.assertEqual([c.args[0] for c in pad.hal.drive_mouth.await_args_list], [1, .6, 0])
+        self.assertFalse((await pad.cmd('sticks', {**owner, 'seq': 2, 'lt': 1}))['accepted'])
+        self.assertFalse((await pad.cmd('sticks', {**owner, 'seq': 5, 'rt': 1,
+                                                  '_client_session': 'stale'}))['accepted'])
+        for invalid in [None, True, '1', -1, 1.01, float('nan'), float('inf')]:
+            with self.assertRaisesRegex(Exception, '扳机'):
+                await pad.cmd('sticks', {**owner, 'seq': 5, 'lt': invalid})
+        self.assertEqual(pad._mouth_target, 0)
+        pad._armed = False
+        self.assertFalse((await pad.cmd('sticks', {**owner, 'seq': 5, 'lt': 1}))['accepted'])
+        self.assertEqual(pad._mouth_target, 0)
+
+    async def test_undelivered_trigger_is_neutralized_on_next_tick_and_heartbeat_loss(self):
+        pad = self.session_pad()
+        pad._drive_owner, pad._armed, pad._axes, pad._source = 'web', True, {}, 'virtual'
+        pad._last_sticks = time.monotonic()
+        pad.hal = SimpleNamespace(move=AsyncMock(), drive_mouth=AsyncMock(
+            side_effect=[asyncio.TimeoutError(), None, None, None]))
+        pad._mouth_target = 1.0
+        await Pad._send_speed(pad, 0, 0, 0)
+        self.assertEqual(pad._mouth_target, 0)
+        self.assertIsNone(pad._mouth_sent)
+        await Pad._send_speed(pad, 0, 0, 0)
+        pad._mouth_target = .5
+        await Pad._send_speed(pad, 0, 0, 0)
+        pad._last_sticks -= 2
+        async def send_and_end(*values):
+            await Pad._send_speed(pad, *values)
+            raise asyncio.CancelledError()
+        pad._send_speed = send_and_end
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(pad._speed_loop(), 1)
+        self.assertEqual([c.args[0] for c in pad.hal.drive_mouth.await_args_list], [1.0, 0.0, .5, 0.0])
+        self.assertTrue(pad._armed)
+
+    async def test_web_control_release_closes_mouth_before_retiring_page_ownership(self):
+        pad = self.session_pad()
+        pad._drive_owner, pad._armed, pad._source = 'web', True, 'virtual'
+        pad._mouth_target = pad._mouth_sent = 1.0
+        pad._last_sticks = time.monotonic()
+        at_write = []
+        async def mouth(opening):
+            at_write.append((opening, pad._drive_owner))
+        pad.hal = SimpleNamespace(move=AsyncMock(), drive_mouth=mouth, drive=AsyncMock())
+        pad._send_speed = Pad._send_speed.__get__(pad)
+        await pad.disconnect_session('web')
+        self.assertEqual(at_write, [(0.0, 'web')])
+        self.assertIsNone(pad._drive_owner)
+        pad.hal.drive.assert_not_awaited()
+
+    async def test_mouth_uses_existing_driver_and_never_crosses_a_driver_epoch(self):
+        client = RobotdMotion('/test')
+        client._exchange = AsyncMock(return_value={'accepted': True})
+        with patch('asyncio.open_unix_connection', new_callable=AsyncMock, create=True) as connect:
+            with self.assertRaisesRegex(RuntimeError, '开始走'):
+                await client.mouth(1)
+            await client.mouth(0)
+            with self.assertRaisesRegex(RuntimeError, '驾驶连接'):
+                await client.call('robot.mouth', {'open': 1})
+            connect.assert_not_awaited()
+        client.enabled = True
+        client._drive_reader, client._drive_writer = object(), object()
+        await client.mouth(.7)
+        client._exchange.assert_awaited_once_with(client._drive_reader, client._drive_writer,
+                                                  'robot.mouth', {'open': .7})
+        async with client._drive_rpc_lock:
+            pending = asyncio.create_task(client.mouth(.8))
+            await asyncio.sleep(0)
+            client.inhibit()
+        with self.assertRaisesRegex(RuntimeError, '取代'):
+            await pending
+        self.assertEqual(client._exchange.await_count, 1)
+
+    async def test_unacknowledged_close_retires_its_driver_before_page_exit(self):
+        client = RobotdMotion('/test')
+        writer = SimpleNamespace(close=Mock(), wait_closed=AsyncMock())
+        client.enabled, client._drive_writer = True, writer
+        client.call = AsyncMock(side_effect=asyncio.TimeoutError())
+        with self.assertRaises(asyncio.TimeoutError):
+            await client.mouth(0)
+        writer.close.assert_called_once()
+        self.assertFalse(client.enabled)
+        self.assertIsNone(client._drive_writer)
+
     async def test_skills_require_live_policy_and_reuse_driver(self):
         client = RobotdMotion('/test')
         client.call = AsyncMock(return_value={'accepted': True})
@@ -432,7 +529,10 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         pad._drive_owner, pad._drive_generation = None, 0
         pad._drive_state, pad._armed, pad._mode = 'off', False, 'drive'
         pad._seq, pad._source, pad._note = -1, None, ''
+        pad._dropped = 0
         pad._target = pad._applied = (0., 0., 0.)
+        pad._mouth_target = pad._mouth_sent = 0.0
+        pad._mouth_lock = asyncio.Lock()
         pad._dirty, pad._last_sticks = False, 0
         pad._wake = asyncio.Event()
         pad._limits = {'vx': .45, 'wz': 1.2}
@@ -783,6 +883,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         pad._drive_owner = None
         pad._drive_generation = 0
         pad._target = pad._applied = (.3, 0, 0)
+        pad._mouth_target = pad._mouth_sent = 0.0
         pad.log_event = lambda *a, **k: None
         await pad._send_speed(.3, 0, 0)
         self.assertTrue(pad._armed)
@@ -842,14 +943,14 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
             await client.drive(True)
         self.assertEqual(client.call.await_count, 1)
 
-    async def test_enable_clears_old_twist_and_maps_velocity(self):
+    async def test_enable_clears_old_mouth_and_twist_and_maps_velocity(self):
         client = RobotdMotion('/test')
         async def begin_session():
             return await client.call('robot.driverSession', {'on': True})
         client._begin_driver_session = AsyncMock(side_effect=begin_session)
         client._close_driver_session = AsyncMock()
         client.call = AsyncMock(side_effect=[{'active': False}, {'healthy': True, 'imu': {'ready': True}},
-                                            {'accepted': True}, {'accepted': True}, {'accepted': True},
+                                            {'accepted': True}, {'accepted': True}, {'accepted': True}, {'accepted': True},
                                             {'healthy': True, 'imu': {'ready': True},
                                              'control_loop': {'last_tick_age_ms': 10},
                                              'execution': {'policy_enabled': True, 'state': 'policy',
@@ -858,8 +959,9 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         await client.drive(True)
         await client.move(.1, -.2, .3)
         self.assertEqual([c.args[0] for c in client.call.await_args_list],
-                         ['robot.servoSession', 'robot.health', 'robot.driverSession', 'robot.stop', 'robot.enable',
+                         ['robot.servoSession', 'robot.health', 'robot.driverSession', 'robot.mouth', 'robot.stop', 'robot.enable',
                           'robot.health', 'robot.move'])
+        self.assertEqual(client.call.await_args_list[3].args[1], {'open': 0.0})
         self.assertEqual(client.call.await_args.args[1], {'vx': .1, 'vy': -.2, 'vyaw': .3})
 
     async def test_drive_exit_stops_then_disables_and_confirms_policy_off(self):

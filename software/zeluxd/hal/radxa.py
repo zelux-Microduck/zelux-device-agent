@@ -343,6 +343,9 @@ class RadxaHal(Hal):
     async def drive(self, on: bool) -> dict:
         return await self._robot_motion.drive(on)
 
+    async def drive_mouth(self, opening: float) -> None:
+        await self._robot_motion.mouth(opening)
+
     async def robot_init(self) -> dict:
         return await self._robot_motion.init()
 
