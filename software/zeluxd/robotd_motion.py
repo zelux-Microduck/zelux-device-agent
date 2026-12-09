@@ -52,10 +52,8 @@ class RobotdMotion:
                 raise RuntimeError('robotd did not acknowledge control request')
             return result
 
-    async def call(self, method, params=None):
-        epoch = self._epoch
-        writer = self._drive_writer
-        async def exchange_temporary():
+    async def _call_once(self, method, params=None):
+        async with asyncio.timeout(1.0):
             reader, writer = await asyncio.open_unix_connection(self.path, limit=65536)
             try:
                 return await self._exchange(reader, writer, method, params)
@@ -65,6 +63,14 @@ class RobotdMotion:
                     await writer.wait_closed()
                 except OSError:
                     pass
+
+    async def read_health(self):
+        """Poll telemetry on its own socket even while the driving lease is active."""
+        return await self._call_once('robot.health')
+
+    async def call(self, method, params=None):
+        epoch = self._epoch
+        writer = self._drive_writer
         async def exchange_session():
             async with self._drive_rpc_lock:
                 if method in ('robot.move', 'robot.stop', 'robot.mouth') and epoch != self._epoch:
@@ -94,7 +100,7 @@ class RobotdMotion:
             return await asyncio.wait_for(exchange_session(), 1.0)
         if method == 'robot.mouth':
             raise RuntimeError('嘴部控制需要现有的驾驶连接')
-        return await asyncio.wait_for(exchange_temporary(), 1.0)
+        return await self._call_once(method, params)
 
     async def _begin_driver_session(self):
         if self._drive_writer is not None:

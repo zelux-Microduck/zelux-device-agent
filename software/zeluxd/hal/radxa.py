@@ -8,7 +8,7 @@
 
 "拼"这件事本身有风险，所以：
 1. 任何一块起不来都只降级那一块，不许拉着整机崩；
-2. 电池没有专门的检测芯片时，用舵机回报的母线电压估算（会标注 `source:"servo_volt"` 和误差）；
+2. 电池没有专门的检测芯片时，用舵机回报的母线电压估算（标注 `source:"servo_volt"`）；
 3. 摄像头的采集、取流与释放由选定的摄像头驱动负责。
 """
 from __future__ import annotations
@@ -21,6 +21,7 @@ from pathlib import Path
 import anyio
 
 from .base import JOINT_IDS, Hal
+from .power import MAX_SAMPLE_AGE_S, fuel_gauge, maintenance_battery, robotd_battery
 from ..audio_playback import speak_espeak
 from ..errors import ZeluxError
 from ..servo_mapping import mirror_leg_id
@@ -43,8 +44,6 @@ except ImportError:
     RadxaServo = None
     from .radxa_tof import RadxaTof
 
-SERVO_MIN_V = 6.4     # 2S 锂电保护点
-SERVO_MAX_V = 8.1     # 满电
 DEFAULT_DRIVER_IDS = {
     "servo": "zelux.servo.feetech-sts-scs",
     "tof": "zelux.tof.st-vl53l5cx",
@@ -69,7 +68,7 @@ class RadxaHal(Hal):
         self.fan = self._construct("fan")
         self.camera = self._construct("camera")
         self._camera_info = {}
-        self._power = {"pct": None, "v": None, "source": "none"}
+        self._power: tuple[dict, float] | None = None
         self._temp: float | None = None
         self._motion_sock = Path("/run/zelux/motiond.sock")
         self._robot_motion = RobotdMotion(getattr(ctx.config, "robotd_socket", "/run/robotd.sock"))
@@ -289,37 +288,37 @@ class RadxaHal(Hal):
         return self._temp
 
     def snapshot_power(self) -> dict:
-        return self._power
+        if self._power is not None and time.monotonic() < self._power[1]:
+            return self._power[0]
+        return {"pct": None, "v": None, "source": "none"}
+
+    async def _read_power(self):
+        gauge = await asyncio.to_thread(fuel_gauge, Path("/sys/class/power_supply"))
+        requested_at = time.monotonic()
+        gauge_sample = (gauge, requested_at + MAX_SAMPLE_AGE_S) if gauge is not None else None
+        if gauge is not None and gauge["pct"] is not None:
+            return gauge_sample
+        try:
+            health = await self._robot_motion.read_health()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.log.debug("robotd 电量读取暂不可用：%s", exc)
+            return gauge_sample
+        runtime = health.get("imu_runtime")
+        if not isinstance(runtime, dict) or runtime.get("simulated") is not False:
+            return gauge_sample
+        sample = robotd_battery(health, requested_at)
+        if sample is not None and time.monotonic() < sample[1]:
+            return sample
+        return gauge_sample or maintenance_battery(self.snapshot_servos())
 
     async def _poll_power(self) -> None:
-        """优先读电池管理芯片；没有就用 15 颗舵机回报的母线电压平均（这是最接近真实的近似）。"""
         while True:
             try:
-                cap = self._battery_capacity()
-                if cap is not None:
-                    self._power = {"pct": cap, "v": None, "source": "fuel_gauge"}
-                else:
-                    volts = [it.get("volt") for it in (self.snapshot_servos().get("items") or [])
-                             if it.get("volt")]
-                    if volts:
-                        v = sum(volts) / len(volts)
-                        pct = max(0.0, min(100.0, (v - SERVO_MIN_V) / (SERVO_MAX_V - SERVO_MIN_V) * 100))
-                        self._power = {"pct": round(pct, 0), "v": round(v, 2),
-                                       "source": "servo_volt", "note": "查表估算，误差约 ±15%"}
-            except Exception:
-                pass
-            await asyncio.sleep(3)
-
-    @staticmethod
-    def _battery_capacity() -> float | None:
-        for p in Path("/sys/class/power_supply").glob("*"):
-            cap = p / "capacity"
-            if cap.exists():
-                try:
-                    return float(cap.read_text().strip())
-                except Exception:
-                    continue
-        return None
+                self._power = await self._read_power()
+            except Exception as exc:
+                self._power = None
+                self.log.debug("电量读取暂不可用：%s", exc)
+            await asyncio.sleep(1)
 
     async def _poll_temp(self) -> None:
         while True:
