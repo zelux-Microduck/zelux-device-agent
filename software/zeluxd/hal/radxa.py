@@ -15,15 +15,13 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
-import subprocess
-import tempfile
 import time
 from pathlib import Path
 
 import anyio
 
 from .base import JOINT_IDS, Hal
+from ..audio_playback import speak_espeak
 from ..errors import ZeluxError
 from ..servo_mapping import mirror_leg_id
 from ..robotd_motion import RobotdMotion
@@ -449,32 +447,4 @@ class RadxaHal(Hal):
         return self.camera.stream_url() if self.camera is not None else None
 
     async def speak(self, text: str, *, playback_device: str | None = None) -> bool:
-        """Fall back to espeak, directing its WAV to the selected PCM when mounted."""
-        exe = shutil.which("espeak-ng") or shutil.which("espeak")
-        if not exe:
-            return False
-
-        async def run(*args, stdin=None, stdout=subprocess.DEVNULL):
-            proc = await asyncio.create_subprocess_exec(*args, stdin=stdin, stdout=stdout,
-                                                        stderr=subprocess.DEVNULL)
-            try:
-                return await asyncio.wait_for(proc.wait(), timeout=10) == 0
-            finally:
-                if proc.returncode is None:
-                    proc.kill()
-                    await proc.wait()
-
-        try:
-            if playback_device is None:
-                return await run(exe, "-v", "zh", "--", text)
-            with tempfile.TemporaryFile() as wav:
-                if not await run(exe, "--stdout", "-v", "zh", "--", text, stdout=wav):
-                    raise RuntimeError("espeak 合成失败")
-                wav.seek(0)
-                if not await run("aplay", "-q", "-D", playback_device, stdin=wav):
-                    raise RuntimeError(f"无法向所选扬声器播放语音（{playback_device}）")
-            return True
-        except (OSError, TimeoutError) as exc:
-            if playback_device is None:
-                return False
-            raise RuntimeError(f"扬声器语音播放失败（{playback_device}）：{exc}") from exc
+        return await speak_espeak(text, playback_device)

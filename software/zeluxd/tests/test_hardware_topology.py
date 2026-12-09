@@ -187,10 +187,50 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
             await playback_device(self.ctx)
 
         legacy_catalog = load_catalog(self.ctx.config)
+        if hasattr(legacy_catalog, "resolve_applied_speaker"):
+            del legacy_catalog.resolve_applied_speaker
+        with patch("zeluxd.modules.hardware.load_catalog", return_value=legacy_catalog):
+            self.ctx.hal.get_speaker.side_effect = None
+            self.speaker.status.return_value = {"available": True}
+            self.assertEqual(await playback_device(self.ctx), self.speaker.playback_device)
         del legacy_catalog.speaker_driver_id
         with patch("zeluxd.modules.hardware.load_catalog", return_value=legacy_catalog):
             with self.assertRaisesRegex(ZeluxError, "更新设备镜像组件"):
                 await playback_device(self.ctx)
+
+    async def test_speaker_route_ignores_fan_errors_and_rejects_stale_deployment(self):
+        self.install_speaker_profile()
+        await self.commit({"topology": {**self.topology, "bindings": []}})
+        stored = self.module._stored()
+        stored["bindings"] = [dict(self.topology["bindings"][0], connector="retired-port")]
+        atomic_json(self.module.path, stored)
+        self.assertTrue((await self.module.status())["binding_error"])
+        catalog = load_catalog(self.ctx.config)
+        route = {"board_fingerprint": stored["board_fingerprint"], "route_fingerprint": "current-route",
+                 "driver_id": "zelux.speaker.fixture", "deployment_id": "fixture-audio",
+                 "accepts_legacy_status": False}
+        # Agent also runs against older companion images. Inject the new catalog
+        # contract here so this status check exercises the same cases on each image.
+        catalog.resolve_applied_speaker = lambda board, profiles, applied: route
+        self.enterContext(patch("zeluxd.modules.hardware.load_catalog", return_value=catalog))
+        unit = self.root / "etc/systemd/system/zelux-hat-audio.path"
+        unit.parent.mkdir(parents=True)
+        unit.touch()
+        path = self.root / "run/zelux-hat-audio/status.json"
+        record = {key: route[key] for key in ("board_fingerprint", "route_fingerprint", "deployment_id", "driver_id")}
+        atomic_json(path, {**record, "state": "ready", "route_fingerprint": "previous-route"})
+        self.assertEqual((await self.module.cmd("speaker_status", {}))["speaker"]["deployment"], "queued")
+        with self.assertRaises(ZeluxError):
+            await playback_device(self.ctx)
+        self.ctx.hal.get_speaker.assert_not_called()
+        atomic_json(path, {"state": "ready", "board_fingerprint": stored["board_fingerprint"]})
+        self.assertEqual((await self.module.cmd("speaker_status", {}))["speaker"]["deployment"], "queued")
+        atomic_json(path, {**record, "state": "ready"})
+        self.assertEqual(await playback_device(self.ctx), self.speaker.playback_device)
+        self.ctx.hal.get_speaker.assert_awaited_once_with("zelux.speaker.fixture")
+        route["deployment_id"] = None
+        atomic_json(path, {**record, "state": "error"})
+        self.assertEqual(await playback_device(self.ctx), self.speaker.playback_device)
 
     async def test_read_only_preview_then_create_disabled_and_explicit_enable_guard(self):
         status = await self.module.cmd("status", {})

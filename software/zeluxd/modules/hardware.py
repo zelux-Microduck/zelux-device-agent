@@ -404,22 +404,16 @@ class Module(BaseModule):
         board = catalog.detect_board(self.boards, self.root)
         profiles = catalog.hat_catalog(self.hats)
         try:
-            catalog.resolve_topology(board, profiles, self._logical(stored))
+            if hasattr(catalog, "resolve_applied_speaker"):
+                route = catalog.resolve_applied_speaker(board, profiles, stored)
+            else:
+                route = hat_speaker.legacy_route(catalog, board, profiles, stored)
         except (ValueError, TypeError, KeyError) as exc:
             raise ZeluxError(str(exc), "not_ready") from exc
-        if stored.get("board_id") != board["id"] or stored.get("board_fingerprint") != board["fingerprint"]:
-            raise ZeluxError("主控身份或档案已变化，请重新应用 HAT 拓扑", "not_ready")
-        profile_id = stored["hats"][0]["profile_id"]
-        profile = next(item for item in profiles if item["id"] == profile_id)
-        if not profile.get("speaker"):
+        if route is None:
             return None, None
-        if not hasattr(catalog, "speaker_driver_id"):
-            raise ZeluxError("请更新设备镜像组件以识别已挂载 HAT 的扬声器驱动", "unavailable")
-        driver_id = catalog.speaker_driver_id(board, profile)
-        if not driver_id:
-            raise ZeluxError("当前主控与 HAT 组合尚无适配的扬声器驱动", "not_ready")
-        state = hat_speaker.deployment_status(self.root, board["fingerprint"], self.speaker_notification_error)
-        return driver_id, state
+        state = hat_speaker.deployment_status(self.root, route, self.speaker_notification_error)
+        return route["driver_id"], state
 
     async def _speaker(self, op, args):
         try:

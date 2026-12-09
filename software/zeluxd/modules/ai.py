@@ -990,6 +990,7 @@ class Pipeline:
         await self._stop_capture()
         if self._worker:
             self._worker.cancel()
+            await asyncio.gather(self._worker, return_exceptions=True)
             self._worker = None
         if self._stream is not None:
             try:
@@ -1002,6 +1003,9 @@ class Pipeline:
         """排队说话，立刻返回一个 future：播报**真正开始**时 resolve（拿真实起播耗时）。"""
         loop = asyncio.get_running_loop()
         fut: asyncio.Future = loop.create_future()
+        if self.mod._stop_flag.is_set():
+            fut.set_result({"engine": "none", "first_ms": None, "skipped": True})
+            return fut
         if self._q is None:
             self._q = asyncio.Queue()
         if self._worker is None or self._worker.done():
@@ -1028,11 +1032,8 @@ class Pipeline:
                 continue
             self._speaking = True
 
-            def on_start(engine: str, t0: float, reason: str | None = None) -> None:
-                payload = {"engine": engine, "first_ms": _ms(t0), "text": text}
-                if reason:
-                    payload["reason"] = reason
-                _resolve(fut, payload)
+            def on_start(engine: str, t0: float) -> None:
+                _resolve(fut, {"engine": engine, "first_ms": _ms(t0), "text": text})
 
             t0 = _now()
             try:
@@ -1054,10 +1055,12 @@ class Pipeline:
                         ok = bool(await self.mod.hal.speak(text, playback_device=device))
                     on_start("hal" if ok else "text", t0)
             except asyncio.CancelledError:
+                _resolve(fut, {"engine": "none", "first_ms": None, "skipped": True})
                 raise
             except Exception as exc:
                 self.log.warning("播报失败：%s", exc)
-                on_start("error", t0, str(exc))
+                _resolve(fut, {"engine": "error", "first_ms": None, "text": text,
+                               "reason": str(exc), "code": getattr(exc, "code", "failed")})
             finally:
                 self._speaking = False
                 if not fut.done():
@@ -1096,6 +1099,8 @@ class Pipeline:
 
             if await asyncio.to_thread(feed):
                 raise RuntimeError("语音播放失败")
+            if await asyncio.to_thread(p1.wait, timeout=90):
+                raise RuntimeError("Piper 语音合成失败")
         finally:
             for p in procs:
                 try:
@@ -1558,6 +1563,8 @@ class Module(BaseModule):
             if not text.strip():
                 raise ZeluxError("要说什么？", "failed")
             res = await self.pipeline.say(text)
+            if res.get("engine") == "error":
+                raise ZeluxError(res["reason"], res["code"])
             return {"ok": True, **res}
         if op == "skills":
             return {"items": self.registry.list(), "count": self.registry.count(),

@@ -97,22 +97,73 @@ class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 await self.pipeline.stop()
 
+    async def test_ai_say_preserves_route_error_and_default_output(self):
+        self.mod.pipeline = self.pipeline
+        self.mod.hal.speak = AsyncMock(return_value=True)
+        with patch.object(ai.hardware, "playback_device", new_callable=AsyncMock) as route, \
+                patch.object(self.pipeline, "capabilities", return_value={"tts": {"mode": "text"}}):
+            route.side_effect = [ZeluxError("部署中", "not_ready"), None, PCM]
+            try:
+                with self.assertRaises(ZeluxError) as failed:
+                    await ai.Module.cmd(self.mod, "say", {"text": "测试"})
+                self.assertEqual((str(failed.exception), failed.exception.code), ("部署中", "not_ready"))
+                self.mod.hal.speak.assert_not_awaited()
+                await ai.Module.cmd(self.mod, "say", {"text": "默认输出"})
+                self.mod.hal.speak.assert_awaited_with("默认输出")
+                await ai.Module.cmd(self.mod, "say", {"text": "配置输出"})
+                self.mod.hal.speak.assert_awaited_with("配置输出", playback_device=PCM)
+            finally:
+                await self.pipeline.stop()
+
+    async def test_stop_waits_for_output_cleanup_and_skips_queued_speech(self):
+        speaking, cleaning, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def speak(*args, **kwargs):
+            speaking.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                await released.wait()
+
+        self.mod.hal.speak = AsyncMock(side_effect=speak)
+        with patch.object(ai.hardware, "playback_device", return_value=PCM), \
+                patch.object(self.pipeline, "capabilities", return_value={"tts": {"mode": "text"}}):
+            current = self.pipeline.say_nowait("第一句")
+            await asyncio.wait_for(speaking.wait(), 1)
+            queued = self.pipeline.say_nowait("第二句")
+            stopping = asyncio.create_task(self.pipeline.stop())
+            try:
+                await asyncio.wait_for(cleaning.wait(), 1)
+                self.assertFalse(stopping.done())
+                self.assertTrue((await queued)["skipped"])
+                self.assertTrue((await self.pipeline.say_nowait("停止时"))["skipped"])
+            finally:
+                released.set()
+                await asyncio.wait_for(stopping, 1)
+            self.assertTrue((await current)["skipped"])
+            self.mod.hal.speak.assert_awaited_once()
+
     async def test_piper_uses_selected_pcm_and_reaps_synth_if_output_fails(self):
         with patch.object(self.pipeline, "capabilities", return_value={"tts": {"rate": 22050}}), \
                 patch.object(ai, "_which", side_effect=lambda name: name), \
                 patch.object(ai, "_newest", return_value=self.root / "model.onnx"), \
                 patch.object(ai.subprocess, "Popen") as synth, \
                 patch.object(ai, "start_player") as start:
+            synth.return_value.wait.return_value = 0
             start.return_value.wait.return_value = 0
             await self.pipeline._play_piper("测试", 0, Mock(), PCM)
             cmd, device = start.call_args.args
             self.assertEqual(device, PCM)
             self.assertEqual(cmd, ["aplay", "-q", "-r", "22050", "-f", "S16_LE", "-t", "raw", "-"])
             self.assertIs(start.call_args.kwargs["stdin"], synth.return_value.stdout)
+            synth.return_value.wait.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "Piper 语音合成失败"):
+                await self.pipeline._play_piper("测试", 0, Mock(), PCM)
             start.side_effect = OSError("player gone")
             with self.assertRaises(OSError):
                 await self.pipeline._play_piper("测试", 0, Mock(), PCM)
-            self.assertEqual(synth.return_value.kill.call_count, 2)
+            self.assertEqual(synth.return_value.kill.call_count, 3)
             self.assertEqual(self.pipeline._procs, [])
 
     async def test_edge_rechecks_route_after_synthesis(self):
@@ -141,7 +192,7 @@ class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(await hal.speak("测试", playback_device=PCM))
             synth, play = spawn.await_args_list
             self.assertIn("--stdout", synth.args)
-            self.assertEqual(play.args, ("aplay", "-q", "-D", PCM))
+            self.assertEqual(play.args, ("aplay", "-D", PCM, "-q"))
             self.assertIs(play.kwargs["stdin"], synth.kwargs["stdout"])
             spawn.reset_mock()
             self.assertTrue(await hal.speak("测试"))
