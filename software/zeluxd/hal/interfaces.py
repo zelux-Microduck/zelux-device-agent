@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
 from typing import Protocol, runtime_checkable
 
 
@@ -37,6 +38,8 @@ class TofDevice(Protocol):
 @runtime_checkable
 class CameraDevice(Protocol):
     async def camera_snapshot(self, path: str) -> bool: ...
+    def snapshot_camera(self, *, refresh: bool = False) -> dict: ...
+    def camera_preview_frames(self) -> AsyncIterator[bytes]: ...
     def camera_stream_url(self) -> str | None: ...
 
 

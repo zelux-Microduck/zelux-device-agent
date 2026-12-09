@@ -292,6 +292,10 @@ class SimHal(Hal):
             self.log.warning("模拟：电量低 %.2f V", self._cache_power["v"])
 
     # ---------------- 视觉 ----------------
+    def snapshot_camera(self, *, refresh: bool = False) -> dict:
+        return {"available": True, "model": "SIM-CAMERA",
+                "snapshot_available": True, "preview_available": False}
+
     async def camera_snapshot(self, path: str) -> bool:
         """画一张带网格的 PNG，用来验证"拍照—存档—回放"整条链路。"""
         w, h = 640, 480

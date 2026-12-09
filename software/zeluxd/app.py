@@ -192,21 +192,15 @@ async def api_camera_preview(request: Request):
 async def api_camera_stream(request: Request):
     if not auth.session(request.cookies.get(COOKIE)):
         return JSONResponse({'ok': False}, status_code=401)
-    camera = getattr(hub.hal, 'camera', None)
-    factory = getattr(camera, 'preview_frames', None)
-    if factory is None:
-        return JSONResponse({'error': '当前摄像头驱动不支持连续预览'}, status_code=503)
-    frames = factory()
+    vision = hub.modules.get('vision')
+    if vision is None:
+        return JSONResponse({'error': '视觉服务未就绪'}, status_code=503)
+    frames = vision.preview_frames()
     try:
-        first = await asyncio.wait_for(anext(frames), 12)
+        first = await anext(frames)
     except BaseException as exc:
         with anyio.CancelScope(shield=True):
-            try:
-                await frames.aclose()
-            finally:
-                wait = getattr(camera, 'wait_preview_closed', None)
-                if wait:
-                    await wait()
+            await frames.aclose()
         if not isinstance(exc, Exception):
             raise
         return JSONResponse({'error': str(exc)}, status_code=503)
@@ -220,11 +214,13 @@ async def api_camera_stream(request: Request):
                    + str(len(frame)).encode() + b'\r\n\r\n' + frame + b'\r\n')
             try:
                 frame = await anext(frames)
+            except StopAsyncIteration:
+                return
             except Exception:
                 log.warning('Camera preview ended', exc_info=True)
                 return
 
-    return CameraStreamingResponse(body(), frames, camera,
+    return CameraStreamingResponse(body(), frames,
                              media_type='multipart/x-mixed-replace; boundary=frame',
                              headers={'Cache-Control': 'no-store', 'X-Accel-Buffering': 'no'})
 

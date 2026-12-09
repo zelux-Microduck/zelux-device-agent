@@ -179,14 +179,21 @@ class DriverRegistry:
 
                 for item in package_descriptors():
                     caps = {name: True for name in item.capabilities}
-                    candidate = DriverDescriptor(item.id, item.id, item.version, item.kind.value,
+                    display_name = item.id
+                    if item.kind.value == "camera" and item.id in self._available:
+                        display_name = self._available[item.id].name
+                        caps["firmware"] = "firmware-upgrade" in item.capabilities
+                    candidate = DriverDescriptor(item.id, display_name, item.version, item.kind.value,
                                                  provider=item.vendor, driver_api=item.protocol,
                                                  models=item.models, capabilities=caps,
                                                  firmware_upgrade_supported="firmware-upgrade" in item.capabilities)
-                    self._available.setdefault(candidate.id, candidate)
+                    if candidate.device_class == "camera":
+                        self._available[candidate.id] = candidate
+                    else:
+                        self._available.setdefault(candidate.id, candidate)
             except ImportError:
                 pass
-        self._active = {item.device_class: item for item in descriptors}
+        self._active = {item.device_class: self._available[item.id] for item in descriptors}
         self._pending: dict[str, DriverDescriptor] = {}
         self._load_selection()
         self._sync_hal_report()
@@ -244,7 +251,12 @@ class DriverRegistry:
                 snap = self.hal.snapshot_imu()
                 return "ready" if (snap.get("ok") or snap.get("device_ready")) else "unavailable"
             if device_class == "camera":
-                return "ready"  # 摄像头无阻塞式快照，具体可用性由 vision 模块报告
+                if self.mode == "sim":
+                    return "ready"
+                available = self.hal.snapshot_camera().get("available")
+                if isinstance(available, bool):
+                    return "ready" if available else "unavailable"
+                return "unknown"
         except Exception:
             return "error"
         return "unknown"
@@ -273,8 +285,8 @@ class DriverRegistry:
             if device_class == "servo":
                 return list(driver.models[:1])
             if device_class == "camera":
-                info = self.hal.info().get("camera", {})
-                return [str(info.get("driver", "V4L2"))] if info.get("available") else []
+                info = self.hal.snapshot_camera()
+                return [str(info["model"])] if info.get("available") and info.get("model") else []
         except Exception:
             return []
         return []

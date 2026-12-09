@@ -19,7 +19,10 @@ import asyncio
 import base64
 import importlib
 import math
+import tempfile
 import time
+import uuid
+from contextlib import aclosing
 from pathlib import Path
 
 from ..errors import ZeluxError
@@ -369,6 +372,7 @@ class Module(BaseModule):
         self._follow_target: str | None = None
         self._task: asyncio.Task | None = None
         self._last_shot: str | None = None
+        self._captured_frame = False
         self._cam_err = ""
         self._store = self.load_store() or {}
         self._store.setdefault("owners", {})
@@ -379,10 +383,18 @@ class Module(BaseModule):
     def state(self) -> dict:
         owners = self._store.get("owners") or {}
         det = self._detector_path()
+        camera = self.hal.snapshot_camera()
+        unavailable = camera.get("snapshot_available") is False and camera.get("preview_available") is False
+        reason = self._cam_err
+        if unavailable:
+            reason = str(camera.get("reason") or camera.get("last_error") or reason
+                         or "当前摄像头无法拍照或预览，请确认设备连接和驱动状态")
         return {"vision": {
             # Online means an actual image was captured, not merely a HAL method exists.
-            "camera": "offline" if self._cam_err else ("online" if self._last_shot or getattr(self, '_last_preview', False) else "unknown"),
-            "camera_reason": self._cam_err,
+            "camera": "offline" if unavailable or self._cam_err else ("online" if self._captured_frame else "unknown"),
+            "camera_reason": reason,
+            **{key: camera[key] for key in ("snapshot_available", "preview_available")
+               if isinstance(camera.get(key), bool)},
             "following": self._following,
             "follow_reason": self._follow_why,
             "follow_target": self._follow_target,
@@ -451,7 +463,7 @@ class Module(BaseModule):
         self._prune()
 
     async def stop(self) -> None:
-        self._following = False
+        await self._follow_stop("视觉服务已停止")
         await super().stop()
 
     # ---------------- 命令 ----------------
@@ -465,11 +477,7 @@ class Module(BaseModule):
             return await self._snapshot()
         if op == 'preview':
             path = Path(self.config.state_dir) / 'camera-preview.png'
-            if not await self.hal.camera_snapshot(str(path)) or not path.is_file():
-                self._cam_err = str(getattr(getattr(self.hal, 'camera', None), 'last_error', '') or '摄像头预览未出图')[:2048]
-                raise ZeluxError(self._cam_err, 'hardware')
-            self._cam_err = ''
-            self._last_preview = True
+            await self._capture_frame(path)
             return {'ok': True, 'url': '/api/camera/preview'}
         if op == "enroll":
             return await self._enroll(args)
@@ -482,27 +490,58 @@ class Module(BaseModule):
         if op == "shots":
             return {"ok": True, "items": self._shot_list(args)}
         if op in ("status", ""):
+            previous = self.hal.snapshot_camera()
+            camera = self.hal.snapshot_camera(refresh=True)
+            if (camera.get("snapshot_available") is False and camera.get("preview_available") is False
+                    or previous.get("device") != camera.get("device")):
+                self._captured_frame = False
+                self._cam_err = ""
             return {"ok": True, "vision": self.state()["vision"]}
         raise ZeluxError(f"vision 不支持 {op}（可用：snapshot/enroll/follow/ask/detect/shots）",
                          "unsupported")
 
-    # ---------------- 拍照 ----------------
-    async def _capture(self, prefix: str = "shot") -> tuple[str, Path]:
-        ts = time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}"
-        name = f"{prefix}-{ts}.png"
-        path = self.shots_dir / name
-        path.parent.mkdir(parents=True, exist_ok=True)
+    async def preview_frames(self):
+        started = False
         try:
-            ok = await self.hal.camera_snapshot(str(path))
+            async with aclosing(self.hal.camera_preview_frames()) as frames:
+                try:
+                    frame = await asyncio.wait_for(anext(frames), 12)
+                except asyncio.TimeoutError as exc:
+                    raise ZeluxError("摄像头等待首帧超时", "hardware") from exc
+                except StopAsyncIteration as exc:
+                    raise ZeluxError("摄像头未返回首帧", "hardware") from exc
+                started = self._captured_frame = True
+                while frame is not None:
+                    self._cam_err = ""
+                    yield frame
+                    frame = await anext(frames, None)
         except Exception as exc:
-            self._cam_err = f"拍照失败：{exc}"
-            raise ZeluxError(f"{self._cam_err}（检查 CSI 排线，或换 usb 摄像头）", "hardware") from None
-        if not ok or not path.exists():
-            camera = getattr(self.hal, 'camera', None)
-            detail = getattr(camera, 'last_error', '')
-            self._cam_err = "摄像头没出图：" + (str(detail)[:2048] if detail else "检查 CSI 驱动、采集工具及设备占用")
-            raise ZeluxError(self._cam_err, "hardware")
+            # A second client can fail to open a stream while the first is receiving frames.
+            # Keep the verified camera state and return this request's failure to its caller.
+            if (started or not self._captured_frame) and getattr(exc, "code", None) not in ("unsupported", "busy"):
+                self._cam_err = str(exc)[:2048]
+            raise
+
+    # ---------------- 拍照 ----------------
+    async def _capture_frame(self, path: Path) -> None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # Only publish complete frames, including when an older driver writes in place.
+            with tempfile.TemporaryDirectory(prefix=".capture-", dir=path.parent) as directory:
+                output = Path(directory) / path.name
+                if not await self.hal.camera_snapshot(str(output)) or not output.is_file() or not output.stat().st_size:
+                    raise ZeluxError("摄像头未出图", "hardware")
+                output.replace(path)
+        except Exception as exc:
+            self._cam_err = str(exc)[:2048] or "摄像头未出图"
+            raise ZeluxError(self._cam_err, getattr(exc, "code", "hardware")) from exc
         self._cam_err = ""
+        self._captured_frame = True
+
+    async def _capture(self, prefix: str = "shot") -> tuple[str, Path]:
+        name = f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex}.png"
+        path = self.shots_dir / name
+        await self._capture_frame(path)
         self._last_shot = name
         self._prune()
         return name, path
@@ -697,19 +736,16 @@ class Module(BaseModule):
 
             path = self._tmp_frame()
             try:
-                ok = await self.hal.camera_snapshot(str(path))
-            except Exception as exc:
-                ok = False
-                self._cam_err = f"拍照失败：{exc}"
-            if not ok:
+                await self._capture_frame(path)
+            except ZeluxError:
                 misses += 1
-                self._cam_err = self._cam_err or "跟随取帧失败：摄像头没出图"
+                if misses == 1:
+                    await self._halt()
                 if misses >= 10:
                     self._following = False
                     self._follow_why = "连续 10 帧拿不到画面，跟随已停"
                     break
             else:
-                self._cam_err = ""
                 misses = 0
                 boxes = await asyncio.to_thread(
                     det.detect_file, str(path), self._follow_target, DET_CONF)

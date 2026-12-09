@@ -22,8 +22,9 @@ python -m zeluxd.tests.test_firmware
 公共消息契约来自 `zelux-protocol`。具体型号驱动将由 `zelux-device-drivers` 发布，
 本仓库只保留迁移期内置实现和 Driver API。
 
-真机启动时优先导入独立的 `zelux-device-drivers` 包；包不存在才使用内置回退实现。
-诊断接口中的 `hal.driver_source` 会明确报告实际来源。
+真机上的摄像头由独立的 `zelux-device-drivers` 包提供。使用配套设备镜像或离线安装包时，该依赖会随 Agent 一起安装。原有摄像头驱动 ID 和选择配置继续可用，缺少驱动或启动失败时，摄像头页会显示具体原因。其他设备仍可使用各自的迁移期回退实现。诊断接口的 `hal.drivers` 列出各设备请求和实际加载的驱动。
+
+默认自动发现摄像头。多摄像头设备可在镜像的 `/etc/zelux/zelux.toml` 中设置 `[camera]` 的 `device`，直接启动 Agent 时可设置 `ZELUX_CAMERA_DEVICE`。V4L2 驱动支持具体的设备节点和 USB 摄像头的 `/dev/v4l/by-id/` 稳定路径。
 
 ## robotd 总线 IMU 管理
 

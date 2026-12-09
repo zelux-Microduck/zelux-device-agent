@@ -80,6 +80,21 @@ class DriverRegistryTests(unittest.TestCase):
         registry = DriverRegistry("radxa", ManagedImuHal())
         self.assertEqual(registry._health("imu"), "ready")
 
+    def test_camera_inventory_uses_cached_availability_and_sensor_identity(self):
+        class CameraHal(_Hal):
+            def snapshot_camera(self):
+                return self.camera
+
+        hal = CameraHal()
+        hal.camera = {"available": False}
+        registry = DriverRegistry("linux", hal)
+        self.assertEqual(registry.get("camera")["health"], "unavailable")
+        hal.camera = {"available": True, "driver": "v4l2-libcamera"}
+        self.assertEqual(registry.get("camera")["health"], "ready")
+        self.assertIsNone(registry.get("camera")["current_model"])
+        hal.camera["model"] = "Fixture camera"
+        self.assertEqual(registry.get("camera")["current_model"], "Fixture camera")
+
     def test_select_active_driver_is_idempotent_and_persisted(self):
         with TemporaryDirectory() as temp:
             registry = DriverRegistry("sim", _Hal(), state_dir=Path(temp), agent_version="1.0.0")

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import abc
+from collections.abc import AsyncIterator
 from typing import Any
 
 from ..errors import ZeluxError, hardware
@@ -82,6 +83,13 @@ class Hal(abc.ABC):
 
     async def camera_snapshot(self, path: str) -> bool:
         return False
+
+    def snapshot_camera(self, *, refresh: bool = False) -> dict:
+        """Read camera capabilities. Only an explicit refresh may probe hardware."""
+        return {}
+
+    def camera_preview_frames(self) -> AsyncIterator[bytes]:
+        raise ZeluxError("当前摄像头驱动不支持连续预览", "unsupported")
 
     def camera_stream_url(self) -> str | None:
         return None

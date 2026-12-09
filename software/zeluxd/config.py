@@ -52,6 +52,7 @@ class Config:
         self.i2c_bus = int(os.environ.get("ZELUX_I2C_BUS", "-1" if self.mode == "linux" else "3"))
         self.tof_addr = int(os.environ.get("ZELUX_TOF_ADDR", "0x52"), 16)
         self.fan_socket = os.environ.get("ZELUX_FAN_SOCK", "/run/zelux/fan.sock")
+        self.camera_device = os.environ.get("ZELUX_CAMERA_DEVICE", "").strip() or None
         self.pwm_setup_socket = os.environ.get("ZELUX_PWM_SETUP_SOCK", "/run/zelux/pwm-setup.sock")
         self.pwm_setup_profile = os.environ.get("ZELUX_PWM_SETUP_PROFILE")
         if self.mode == "linux" and self.pwm_setup_profile is None:

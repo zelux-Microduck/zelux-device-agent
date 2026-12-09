@@ -9,19 +9,19 @@
 "拼"这件事本身有风险，所以：
 1. 任何一块起不来都只降级那一块，不许拉着整机崩；
 2. 电池没有专门的检测芯片时，用舵机回报的母线电压估算（会标注 `source:"servo_volt"` 和误差）；
-3. 摄像头优先 ffmpeg(v4l2)，其次 libcamera-still；都没有就如实返回 False。
+3. 摄像头的采集、取流与释放由选定的摄像头驱动负责。
 """
 from __future__ import annotations
 
 import asyncio
 import json
-import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+import anyio
 
 from .base import JOINT_IDS, Hal
 from ..errors import ZeluxError
@@ -30,21 +30,20 @@ from ..robotd_motion import RobotdMotion
 try:
     # 正式路径：驱动由独立仓库/包发布，Agent 不随驱动版本一起升级。
     from zelux_drivers import create as create_driver, descriptor as driver_descriptor
-    from zelux_drivers.radxa import RadxaCamera, RadxaFan, RadxaIMU, RadxaServo, RadxaTof
 
     DRIVER_SOURCE = "zelux-device-drivers"
 except ImportError:
-    # 迁移期兼容：旧镜像尚未安装独立驱动包时继续可启动。
+    create_driver = None
+    driver_descriptor = None
+    DRIVER_SOURCE = "builtin-fallback"
+
+try:
+    from zelux_drivers.radxa import RadxaFan, RadxaIMU, RadxaServo, RadxaTof
+except ImportError:
     RadxaFan = None
     from .radxa_imu import RadxaIMU
     RadxaServo = None
     from .radxa_tof import RadxaTof
-
-    RadxaCamera = None
-    create_driver = None
-    driver_descriptor = None
-
-    DRIVER_SOURCE = "builtin-fallback"
 
 SERVO_MIN_V = 6.4     # 2S 锂电保护点
 SERVO_MAX_V = 8.1     # 满电
@@ -71,6 +70,7 @@ class RadxaHal(Hal):
         self.tof = self._construct("tof")
         self.fan = self._construct("fan")
         self.camera = self._construct("camera")
+        self._camera_info = {}
         self._power = {"pct": None, "v": None, "source": "none"}
         self._temp: float | None = None
         self._motion_sock = Path("/run/zelux/motiond.sock")
@@ -98,7 +98,7 @@ class RadxaHal(Hal):
 
     def _builtin(self, kind: str):
         classes = {"servo": RadxaServo, "imu": RadxaIMU, "tof": RadxaTof,
-                   "fan": RadxaFan, "camera": RadxaCamera}
+                   "fan": RadxaFan}
         cls = classes[kind]
         if cls is None:
             return None
@@ -127,6 +127,11 @@ class RadxaHal(Hal):
                                         "fallback": force_default, "error": None}
             return part
         except Exception as exc:
+            if kind == "camera":
+                self.driver_report[kind] = {"requested": wanted, "loaded": None, "fallback": False,
+                                            "error": f"无法加载摄像头驱动 {wanted}：{exc}"}
+                self.log.error("%s", self.driver_report[kind]["error"])
+                return None
             if wanted != DEFAULT_DRIVER_IDS[kind]:
                 self.log.error("%s 驱动 %s 构造失败（%s），回退默认驱动", kind, wanted, exc)
                 part = self._construct(kind, force_default=True)
@@ -157,6 +162,15 @@ class RadxaHal(Hal):
                 self.log.info("%s 已启动", name)
             except Exception as exc:
                 report = self.driver_report[kind]
+                if kind == "camera":
+                    try:
+                        await part.stop()
+                    except Exception:
+                        self.log.warning("摄像头启动失败后的清理出错", exc_info=True)
+                    self.camera = None
+                    report.update(loaded=None, error=f"摄像头驱动 {report['requested']} 启动失败：{exc}")
+                    self.log.error("%s", report["error"])
+                    continue
                 if report.get("loaded") != DEFAULT_DRIVER_IDS[kind]:
                     self.log.error("%s 的所选驱动起不来（%s），尝试默认驱动", name, exc)
                     try:
@@ -175,6 +189,7 @@ class RadxaHal(Hal):
                 if not self.driver_report[kind].get("error"):
                     self.driver_report[kind]["error"] = f"启动失败：{exc}"
                 self.log.error("%s 起不来（%s），这一块会显示不可用", name, exc)
+        self.snapshot_camera(refresh=True)
         self._tasks = [asyncio.create_task(self._poll_power()), asyncio.create_task(self._poll_temp())]
 
     async def stop(self) -> None:
@@ -199,7 +214,7 @@ class RadxaHal(Hal):
                 "imu": self.imu.info() if self.imu else {"available": False},
                 "tof": self.tof.info() if self.tof else {"available": False},
                 "fan": self.fan.info() if self.fan else {"available": False},
-                "camera": self.camera.info() if self.camera else {"available": False, "driver": "builtin"},
+                "camera": self.snapshot_camera(),
                 "motiond": self._motion_sock.exists()}
 
     # ---------------- 舵机 ----------------
@@ -387,50 +402,51 @@ class RadxaHal(Hal):
             return False
 
     # ---------------- 视觉 ----------------
-    async def camera_snapshot(self, path: str) -> bool:
-        if self.camera is not None:
-            return await self.camera.snapshot(path)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        dev = self._video_device()
-        cmds = []
-        if dev and shutil.which("ffmpeg"):
-            cmds.append(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "v4l2",
-                         "-i", dev, "-frames:v", "1", "-y", path])
-        if shutil.which("libcamera-still"):
-            cmds.append(["libcamera-still", "-n", "-t", "1", "--width", "1280", "--height", "720",
-                         "-o", path.replace(".png", ".jpg")])
-        for cmd in cmds:
+    def snapshot_camera(self, *, refresh: bool = False) -> dict:
+        if self.camera is None:
+            return {"available": False, "snapshot_available": False, "preview_available": False,
+                    "reason": self.driver_report["camera"].get("error") or "未加载摄像头驱动"}
+        if refresh:
             try:
-                proc = await asyncio.create_subprocess_exec(*cmd, stdout=subprocess.DEVNULL,
-                                                            stderr=subprocess.PIPE)
-                await asyncio.wait_for(proc.wait(), timeout=8)
-                target = Path(cmd[-2] if cmd[-2] != "-y" else cmd[-1])
-                if proc.returncode == 0 and (target.exists() or Path(path).exists()):
-                    return True
-            except Exception:
-                continue
-        return False
+                self._camera_info = dict(self.camera.info())
+            except Exception as exc:
+                self._camera_info = {"reason": f"无法读取摄像头状态：{exc}"}
+            if not callable(getattr(self.camera, "preview_frames", None)):
+                self._camera_info["preview_available"] = False
+        return self._camera_info.copy()
 
-    @staticmethod
-    def _video_device() -> str | None:
-        for p in sorted(Path("/dev").glob("video*")):
-            return str(p)
-        return None
+    async def camera_snapshot(self, path: str) -> bool:
+        if self.camera is None:
+            raise ZeluxError(self.snapshot_camera()["reason"], "unavailable")
+        if not await self.camera.snapshot(path):
+            raise ZeluxError(getattr(self.camera, "last_error", "") or "摄像头未出图", "hardware")
+        return True
+
+    async def camera_preview_frames(self):
+        camera = self.camera
+        if camera is None:
+            raise ZeluxError(self.snapshot_camera()["reason"], "unavailable")
+        preview = getattr(camera, "preview_frames", None)
+        if not callable(preview):
+            raise ZeluxError("当前摄像头驱动不支持连续预览", "unsupported")
+        frames = preview()
+        try:
+            async for frame in frames:
+                yield frame
+        finally:
+            # Starlette can cancel an in-progress read as well as a suspended send.
+            with anyio.CancelScope(shield=True):
+                try:
+                    close = getattr(frames, "aclose", None)
+                    if close:
+                        await close()
+                finally:
+                    wait = getattr(camera, "wait_preview_closed", None)
+                    if wait:
+                        await wait()
 
     def camera_stream_url(self) -> str | None:
-        """摄像头实时流由 media 侧（WebRTC/go2rtc）提供；没起就返回 None，前端显示占位。"""
-        if self.camera is not None:
-            return self.camera.stream_url()
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.settimeout(0.15)
-        try:
-            if sock.connect_ex(("127.0.0.1", 8443)) == 0:
-                return f"/camera/stream"
-        except Exception:
-            pass
-        finally:
-            sock.close()
-        return None
+        return self.camera.stream_url() if self.camera is not None else None
 
     async def speak(self, text: str, *, playback_device: str | None = None) -> bool:
         """Fall back to espeak, directing its WAV to the selected PCM when mounted."""

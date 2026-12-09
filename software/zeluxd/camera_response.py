@@ -4,10 +4,9 @@ from fastapi.responses import StreamingResponse
 
 
 class CameraStreamingResponse(StreamingResponse):
-    def __init__(self, content, frames, camera, **kwargs):
+    def __init__(self, content, frames, **kwargs):
         super().__init__(content, **kwargs)
         self.frames = frames
-        self.camera = camera
 
     async def __call__(self, scope, receive, send):
         try:
@@ -19,9 +18,4 @@ class CameraStreamingResponse(StreamingResponse):
                 try:
                     await self.body_iterator.aclose()
                 finally:
-                    try:
-                        await self.frames.aclose()
-                    finally:
-                        wait = getattr(self.camera, 'wait_preview_closed', None)
-                        if wait:
-                            await wait()
+                    await self.frames.aclose()

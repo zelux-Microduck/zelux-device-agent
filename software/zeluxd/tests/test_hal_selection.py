@@ -101,6 +101,41 @@ class HalSelectionTests(unittest.TestCase):
         self.assertEqual(hal.driver_report["imu"]["version"], "3.2.1")
         self.assertIsNone(hal.driver_report["imu"]["metadata_error"])
 
+    def test_selected_camera_is_not_replaced_after_load_or_start_failure(self):
+        requested = "zelux.camera.fixture"
+        for phase in ("construct", "start"):
+            with self.subTest(phase=phase):
+                made = []
+                camera = _Part(requested, fail_start=True)
+                camera.stop = AsyncMock()
+                def factory(identifier, *_args, **_kwargs):
+                    made.append(identifier)
+                    if identifier == requested:
+                        if phase == "construct":
+                            raise RuntimeError("fixture dependency missing")
+                        return camera
+                    return _Part(identifier)
+
+                async def run():
+                    hal = RadxaHal(_ctx(), selection={"camera": requested}, factory=factory)
+                    await hal.start()
+                    try:
+                        self.assertIsNone(hal.camera)
+                        self.assertNotIn(DEFAULT_DRIVER_IDS["camera"], made)
+                        report = hal.driver_report["camera"]
+                        self.assertEqual(report["requested"], requested)
+                        self.assertIsNone(report["loaded"])
+                        self.assertFalse(report["fallback"])
+                        reason = "fixture dependency missing" if phase == "construct" else "selected driver failed"
+                        self.assertIn(reason, hal.snapshot_camera()["reason"])
+                        with self.assertRaisesRegex(ZeluxError, reason):
+                            await hal.camera_snapshot("unused.png")
+                    finally:
+                        await hal.stop()
+                asyncio.run(run())
+                if phase == "start":
+                    camera.stop.assert_awaited_once()
+
     def test_start_failure_falls_back_only_failed_device(self):
         def factory(driver_id, *_args, **_kwargs):
             return _Part(driver_id, fail_start=driver_id == "zelux.tof.broken")
