@@ -4,7 +4,9 @@ import json
 import math
 
 
+MIN_DRIVE_API = 48
 DRIVE_CONFIRM_TIMEOUT_S = 1.5
+PARK_CONFIRM_TIMEOUT_S = 5.0
 DRIVE_POLL_INTERVAL_S = 0.05
 
 
@@ -45,7 +47,7 @@ class RobotdMotion:
                 raise RuntimeError('missing robotd result')
             if result.get('accepted') is False:
                 raise RobotdRefused(result.get('reason') or 'robotd refused request')
-            if method in ('robot.stop', 'robot.enable', 'robot.move', 'robot.relax',
+            if method in ('robot.stop', 'robot.park', 'robot.enable', 'robot.move', 'robot.relax',
                           'robot.driverSession', 'robot.do') and result.get('accepted') is not True:
                 raise RuntimeError('robotd did not acknowledge control request')
             return result
@@ -98,6 +100,12 @@ class RobotdMotion:
         self._drive_reader, self._drive_writer = reader, writer
         try:
             async with self._drive_rpc_lock:
+                hello = await asyncio.wait_for(
+                    self._exchange(reader, writer, 'hello', {'api_version': MIN_DRIVE_API}), 1.0)
+                api = hello.get('api_version')
+                if type(api) is not int or api < MIN_DRIVE_API:
+                    raise RuntimeError(f'驾驶和停车需要 robotd API {MIN_DRIVE_API} 或更高版本'
+                                       f'（当前 {api}），请升级主控运行包')
                 result = await asyncio.wait_for(
                     self._exchange(reader, writer, 'robot.driverSession', {'on': True}), 1.0)
             if result.get('accepted') is not True:
@@ -170,24 +178,20 @@ class RobotdMotion:
                 await self._close_driver_session()
                 raise
         else:
-            current = await self.call('robot.health')
-            execution = current.get('execution')
-            if not isinstance(execution, dict) or execution.get('profile') not in ('hd1910-walk-v2', 'hd1910-skills-v1'):
-                raise RuntimeError(
-                    'Current robotd does not declare the walk-v2 hold-current-pose exit contract; '
-                    'the robot is parked but policy disable was not sent. Use relax or a compatible robotd.'
-                )
-            if self._drive_writer is None:
-                if execution.get('policy_enabled') is False:
-                    return self._policy_stopped_result(execution)
-                raise RuntimeError('网页驾驶控制连接已断开，不能安全执行退出；请重新连接后使用卸力')
             try:
+                current = await self.call('robot.health')
+                execution = current.get('execution')
+                if not isinstance(execution, dict) or execution.get('profile') not in ('hd1910-walk-v2', 'hd1910-skills-v1'):
+                    raise RuntimeError('当前 robotd 没有提供 HD1910 walk-v2 停车能力，请检查运行配置')
+                if self._drive_writer is None:
+                    if execution.get('policy_enabled') is False and execution.get('state') != 'parking':
+                        return self._policy_stopped_result(execution)
+                    raise RuntimeError('网页驾驶控制连接已断开，不能安全执行退出；请重新连接后使用卸力')
                 await self.call('robot.stop')
                 if epoch != self._epoch:
                     raise RuntimeError('退出驾驶请求已被更新的安全操作取代')
-                # Parking keeps policy enabled; exit holds measured pose, never HOME.
-                await self.call('robot.enable', {'on': False})
-                health = await self._wait_execution(False, epoch)
+                await self.call('robot.park')
+                health = await self._wait_execution(False, epoch, parking=True)
                 self.enabled = False
                 await self.call('robot.driverSession', {'on': False})
             finally:
@@ -227,10 +231,11 @@ class RobotdMotion:
     def _policy_stopped_result(execution):
         warning = ('策略已关闭；仍存在执行故障：' + str(execution['fault'])
                    if execution.get('fault') else None)
-        return {'accepted': True, 'execution': execution, 'warning': warning,
-                'note': warning or '策略状态已确认关闭；未卸力，未重新初始化站姿'}
+        note = {'holding': '行走策略已关闭，关节处于保持状态',
+                'limp': '行走策略已关闭，主控报告已卸力'}.get(execution.get('state'), '行走策略已关闭')
+        return {'accepted': True, 'execution': execution, 'warning': warning, 'note': warning or note}
 
-    async def _wait_execution(self, expected, epoch):
+    async def _wait_execution(self, expected, epoch, *, parking=False):
         last = None
         async def poll():
             nonlocal last
@@ -245,7 +250,9 @@ class RobotdMotion:
                 # Retain the fault in the response; never erase it to claim healthy.
                 if expected and execution.get('fault'):
                     raise RuntimeError('robotd 策略执行故障：' + str(execution['fault']))
-                if execution.get('policy_enabled') is expected:
+                if execution.get('policy_enabled') is expected and not (
+                    parking and execution.get('state') == 'parking'
+                ):
                     if expected:
                         loop = last.get('control_loop') or {}
                         age = loop.get('last_tick_age_ms')
@@ -260,7 +267,7 @@ class RobotdMotion:
                 await asyncio.sleep(DRIVE_POLL_INTERVAL_S)
 
         try:
-            return await asyncio.wait_for(poll(), DRIVE_CONFIRM_TIMEOUT_S)
+            return await asyncio.wait_for(poll(), PARK_CONFIRM_TIMEOUT_S if parking else DRIVE_CONFIRM_TIMEOUT_S)
         except asyncio.TimeoutError as exc:
             state = (last or {}).get('execution')
             actual = state.get('policy_enabled') if isinstance(state, dict) else 'unknown'

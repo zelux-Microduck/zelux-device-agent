@@ -117,7 +117,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
             methods = [c.args[0] for c in client.call.await_args_list]
             self.assertNotIn('robot.init', methods)
             if connected:
-                self.assertIn('robot.enable', methods)
+                self.assertIn('robot.park', methods)
+                self.assertNotIn('robot.enable', methods)
                 client._close_driver_session.assert_awaited_once()
             else:
                 self.assertEqual(methods, ['robot.health'])
@@ -133,6 +134,16 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         client.call = AsyncMock(return_value={})
         with self.assertRaisesRegex(RuntimeError, '缺少'):
             await client._wait_execution(False, client._epoch)
+
+    async def test_park_waits_for_robot_feedback_before_releasing_its_socket(self):
+        client = RobotdMotion('/test')
+        client.call = AsyncMock(side_effect=[
+            {'execution': {'policy_enabled': False, 'state': 'parking'}},
+            {'execution': {'policy_enabled': False, 'state': 'holding'}},
+        ])
+        result = await client._wait_execution(False, client._epoch, parking=True)
+        self.assertEqual(result['execution']['state'], 'holding')
+        self.assertEqual(client.call.await_count, 2)
 
     async def test_start_still_rejects_execution_fault(self):
         client = RobotdMotion('/test')
@@ -796,6 +807,25 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
             await client.move(.1, 0, 0)
         client.call.assert_not_awaited()
 
+    async def test_parking_protocol_is_negotiated_on_the_socket_before_claiming_driver(self):
+        for version in (47, None, 48):
+            with self.subTest(version=version):
+                client = RobotdMotion('/test')
+                reader = object()
+                writer = SimpleNamespace(close=lambda: None, wait_closed=AsyncMock())
+                client._exchange = AsyncMock(side_effect=[{'api_version': version}, {'accepted': True}])
+                with patch('asyncio.open_unix_connection', new=AsyncMock(return_value=(reader, writer)), create=True):
+                    if version == 48:
+                        await client._begin_driver_session()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'robotd API 48'):
+                            await client._begin_driver_session()
+                        self.assertIsNone(client._drive_writer)
+                calls = client._exchange.await_args_list
+                self.assertEqual([c.args[2] for c in calls],
+                                 ['hello', 'robot.driverSession'] if version == 48 else ['hello'])
+                self.assertTrue(all(c.args[:2] == (reader, writer) for c in calls))
+
     async def test_unhealthy_or_unknown_imu_never_enables(self):
         for health in ({'healthy': False, 'reason': 'missing policy'}, {'healthy': True}):
             client = RobotdMotion('/test')
@@ -845,9 +875,8 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
                                             {'accepted': True}])
         result = await client.drive(False)
         self.assertEqual([c.args[0] for c in client.call.await_args_list],
-                         ['robot.health', 'robot.stop', 'robot.enable', 'robot.health',
+                         ['robot.health', 'robot.stop', 'robot.park', 'robot.health',
                           'robot.driverSession'])
-        self.assertEqual(client.call.await_args_list[2].args[1], {'on': False})
         self.assertFalse(client.enabled)
         self.assertFalse(result['execution']['policy_enabled'])
 
@@ -922,7 +951,7 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await enable
         await exit_task
-        self.assertIn('robot.enable', methods)
+        self.assertIn('robot.park', methods)
         self.assertEqual(methods[-2:], ['robot.health', 'robot.driverSession'])
         self.assertFalse(client.enabled)
 
