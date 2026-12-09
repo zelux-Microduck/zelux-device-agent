@@ -63,6 +63,41 @@ def atomic_json(path, data):
             os.unlink(name)
 
 
+async def check_pwm_switch(driver, board, pin_id, op):
+    """Protect enabled fan inventory, including instances with no exported PWM."""
+    if op not in ("preview", "apply", "rollback") or not board:
+        return
+    headers = (board.get("profile") or {}).get("headers", {})
+    resources = {pin["pwm_pin_id"]: pin.get("pwm_channel_of", pin["pwm_pin_id"])
+                 for header in headers.values() for pin in header.values() if pin.get("pwm_pin_id")}
+    if pin_id not in resources:
+        return
+    peers = {pin for pin, channel in resources.items() if channel == resources[pin_id] and pin != pin_id}
+    if not peers:
+        return
+    instances = (await driver.refresh()).get("inventory", {}).get("instances")
+    if not isinstance(instances, list):
+        raise ZeluxError("无法核验共享 PWM 通道的风扇清单", "unavailable")
+    # A rollback removes the selected boot route. An apply replaces its peers.
+    displaced = {pin_id} if op == "rollback" else peers
+    legacy = []
+    for item in instances:
+        if not item.get("enabled"):
+            continue
+        if item.get("pwm_pin") in displaced:
+            raise ZeluxError(f"风扇 {item['id']} 已启用并使用此共享 PWM 通道，请先禁用该实例", "resource_busy")
+        if item.get("pwm_pin") not in resources:
+            legacy.append(item)
+    if legacy:
+        pins = (await driver.pwm_setup("status")).get("pwm_setup", {}).get("mapped_pins", [])
+        target = next((p for p in pins if p.get("id") == pin_id), {})
+        for item in legacy:
+            pwm = item.get("pwm") or {}
+            if all(target.get(key) is None or pwm.get(key) is None or target[key] == pwm[key]
+                   for key in ("chip", "channel")):
+                raise ZeluxError(f"已启用的风扇 {item['id']} 可能使用此共享 PWM 通道，请先禁用该实例", "resource_busy")
+
+
 class Module(BaseModule):
     name = "hardware"
 
@@ -113,7 +148,9 @@ class Module(BaseModule):
     def require_detected_board(self):
         catalog = load_catalog(self.config)
         try:
-            catalog.require_board(catalog.detect_board(self.boards, self.root))
+            board = catalog.detect_board(self.boards, self.root)
+            catalog.require_board(board)
+            return board
         except ValueError as exc:
             raise ZeluxError(str(exc), "not_ready") from None
 
@@ -337,7 +374,9 @@ class Module(BaseModule):
                     raise ZeluxError("请先选择 PWM 风扇接口绑定", "denied")
                 if op != "pwm_preview" and args.get("confirm") is not True:
                     raise ZeluxError("设备树修改需要明确确认", "denied")
-                return await self._driver().pwm_setup(op.removeprefix("pwm_"), pin_id=route["pwm_pin_id"],
+                setup_op = op.removeprefix("pwm_")
+                await check_pwm_switch(self._driver(), status["board"], route["pwm_pin_id"], setup_op)
+                return await self._driver().pwm_setup(setup_op, pin_id=route["pwm_pin_id"],
                     token=args.get("token", ""), confirm=args.get("confirm") is True)
             if op == "reconcile":
                 pending = self.path.with_name("hardware-operation.json")

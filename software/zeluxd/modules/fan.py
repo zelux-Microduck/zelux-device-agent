@@ -15,7 +15,7 @@ from typing import Any
 from ..errors import ZeluxError
 from ..hal.radxa_fan import DEFAULT_PCT, FanUnavailable, clamp_pct, normalize_curve
 from .base import BaseModule
-from .hardware import hardware_lock
+from .hardware import check_pwm_switch, hardware_lock
 
 
 class Module(BaseModule):
@@ -207,8 +207,7 @@ class Module(BaseModule):
         return {"ok": True, **result}
 
     async def _pwm_setup(self, op: str, args: dict) -> dict:
-        if op != "pwm_setup_status":
-            await self._assert_detected_board()
+        board = await self._assert_detected_board() if op != "pwm_setup_status" else None
         driver = self._require_instance_driver("pwm_setup")
         setup_op = op.removeprefix("pwm_setup_")
         pin_id = args.get("pin_id", "")
@@ -220,6 +219,7 @@ class Module(BaseModule):
         if setup_op in ("apply", "rollback") and args.get("confirm") is not True:
             raise ZeluxError("该操作必须由用户明确确认", "denied")
         try:
+            await check_pwm_switch(driver, board, pin_id, setup_op)
             return await driver.pwm_setup(setup_op, pin_id=pin_id, token=token,
                                           confirm=args.get("confirm") is True)
         except FanUnavailable as exc:
@@ -228,7 +228,7 @@ class Module(BaseModule):
     async def _assert_detected_board(self):
         topology = getattr(self.ctx.hub, "modules", {}).get("hardware")
         if topology:
-            topology.require_detected_board()
+            return topology.require_detected_board()
 
     async def _instance_create(self, args: dict) -> dict:
         driver = self._require_instance_driver("create_instance")

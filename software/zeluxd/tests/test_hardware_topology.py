@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 from zeluxd.errors import ZeluxError
 from zeluxd.modules.hardware import Module, load_catalog, atomic_json, playback_device
+from zeluxd.modules.fan import Module as FanModule
 
 
 class Driver:
@@ -270,6 +271,36 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         await self.module.cmd("pwm_preview", {"topology": self.topology, "device_id": "fan-1"})
         self.assertEqual(self.driver.calls[-1][1]["pin_id"], "orangepi-zero3w-pin21-pwm0-pe3")
         self.assertEqual(self.driver.created, [])
+
+    async def test_shared_pwm_switch_rechecks_enabled_inventory_on_both_api_paths(self):
+        pin7 = "orangepi-zero3w-pin7-pwm0-pb4"
+        pin21 = "orangepi-zero3w-pin21-pwm0-pe3"
+        self.topology["bindings"][0]["connector"] = "J6"
+        self.driver.ready = False
+        old = {"id": "old-fan", "pwm_pin": pin21, "enabled": False, "pwm": {"chip": 10, "channel": 0}}
+        self.driver.instances.append(old)
+        fan = FanModule(self.ctx)
+        for module, prefix, args in ((fan, "pwm_setup_", {"pin_id": pin7}),
+                                     (self.module, "pwm_", {"device_id": "fan-1", "topology": self.topology})):
+            old["enabled"] = False
+            await module.cmd(prefix + "preview", args)
+            old["enabled"] = True
+            for action in ("preview", "apply"):
+                opts = {**args, "token": "old-token", "confirm": True} if action == "apply" else args
+                before = len(self.driver.calls)
+                with self.assertRaises(ZeluxError) as caught:
+                    await module.cmd(prefix + action, opts)
+                self.assertEqual(caught.exception.code, "resource_busy")
+                self.assertNotIn(action, [op for op, _ in self.driver.calls[before:]])
+        # Legacy chip/channel-only instances have no stable physical pin ID.
+        del old["pwm_pin"]
+        with self.assertRaisesRegex(ZeluxError, "共享 PWM"):
+            await fan.cmd("pwm_setup_preview", {"pin_id": pin21})
+        old["pwm"]["channel"] = 1
+        await fan.cmd("pwm_setup_preview", {"pin_id": pin21})
+        old.update(pwm_pin=pin7)
+        with self.assertRaisesRegex(ZeluxError, "共享 PWM"):
+            await fan.cmd("pwm_setup_rollback", {"pin_id": pin7, "confirm": True})
 
     async def test_expired_token_and_external_topology_edit_are_rejected(self):
         preview = await self.preview()
