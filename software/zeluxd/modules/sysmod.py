@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import subprocess
 import time
@@ -12,6 +13,28 @@ import time
 from .. import __version__
 from ..errors import ZeluxError
 from .base import BaseModule
+
+
+_LOGIN1 = ("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager")
+
+
+def _login1(verb: str, *args: str) -> str:
+    try:
+        result = subprocess.run(
+            ["busctl", "--system", "--allow-interactive-authorization=no", "--timeout=4s", "--json=short",
+             verb, *_LOGIN1, *args],
+            capture_output=True, encoding="utf-8", errors="replace", timeout=5,
+        )
+    except FileNotFoundError as exc:
+        raise ZeluxError("主控缺少系统电源工具 busctl", "unavailable") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ZeluxError("系统电源服务应答超时，请先检查主控状态", "timeout") from exc
+    except OSError as exc:
+        raise ZeluxError(f"无法调用系统电源服务：{exc}", "unavailable") from exc
+    if result.returncode:
+        reason = result.stderr.strip() or f"busctl 退出码 {result.returncode}"
+        raise ZeluxError(f"系统电源服务拒绝或无法处理请求：{reason}", "unavailable")
+    return result.stdout
 
 
 class Module(BaseModule):
@@ -52,17 +75,15 @@ class Module(BaseModule):
             return {"now": time.time(), "text": time.strftime("%Y-%m-%d %H:%M:%S")}
         if op == "wifi_scan":
             return {"networks": await self._wifi_scan()}
-        if op == "reboot":
-            if not args.get("confirm"):
-                raise ZeluxError("重启前请确认：舵机会保持当前姿势（不断电）", "denied")
-            self.log_event("正在重启主控…", cat="sys")
-            asyncio.create_task(self._later("reboot"))
-            return {"ok": True, "note": "约 40 秒后回来"}
-        if op == "poweroff":
-            if not args.get("confirm"):
-                raise ZeluxError("关机前请先让鸭子坐下或扶着它", "denied")
-            asyncio.create_task(self._later("poweroff"))
-            return {"ok": True}
+        if op in ("reboot", "poweroff"):
+            label = "重启" if op == "reboot" else "关机"
+            if args.get("confirm") is not True:
+                raise ZeluxError(f"请先固定支撑机器人并确认{label}", "denied")
+            if self.config.mode not in ("linux", "radxa"):
+                raise ZeluxError("模拟模式下无法控制主机电源", "unsupported")
+            await self._schedule_power(op)
+            self.log_event(f"系统已接受{label}请求", cat="sys")
+            return {"ok": True, "accepted": True, "action": op}
         if op == "sim_hook":
             hook = getattr(self.hal, "sim_hook", None)
             if not hook:
@@ -70,12 +91,25 @@ class Module(BaseModule):
             return await hook(str(args.get("name")), args)
         raise ZeluxError(f"sys 不支持 {op}", "unsupported")
 
-    async def _later(self, what: str) -> None:
-        await asyncio.sleep(1.0)
+    async def _schedule_power(self, action: str) -> None:
+        # ScheduleShutdown replaces an existing plan. Preserve power requests
+        # made by another Studio session or the host administrator.
+        status = await asyncio.to_thread(_login1, "get-property", "ScheduledShutdown")
         try:
-            subprocess.Popen(["systemctl", what], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except Exception as exc:
-            self.log_event(f"{what} 失败：{exc}", level="error", cat="sys")
+            prop = json.loads(status)
+            if prop["type"] != "(st)":
+                raise ValueError
+            pending, _ = prop["data"]
+            if not isinstance(pending, str):
+                raise ValueError
+        except (ValueError, TypeError, KeyError) as exc:
+            raise ZeluxError("无法确认主控当前的电源计划", "unavailable") from exc
+        if pending:
+            raise ZeluxError("系统已有待执行的电源操作", "busy")
+        # logind owns the timer so its acknowledgement can reach the browser
+        # before shutdown stops the Agent. The timestamp is wall-clock usec.
+        when = time.time_ns() // 1000 + 3_000_000
+        await asyncio.to_thread(_login1, "call", "ScheduleShutdown", "st", action, str(when))
 
     async def _wifi_scan(self) -> list:
         if not shutil.which("nmcli"):
