@@ -26,6 +26,7 @@ from pathlib import Path
 from ..errors import ZeluxError, denied, hardware, unsupported
 from ..hal.base import JOINT_IDS, JOINT_NAMES
 from ..servo_mapping import mirror_leg_id
+from ..servo_pose import PoseMove, SPEED as POSE_SPEED
 from .base import BaseModule
 
 CENTER = 2048
@@ -63,10 +64,6 @@ POSES: dict[str, dict[int, float]] = {
              30: 1, 31: 1, 32: 0, 33: 0, 34: 0,
              10: 0, 11: 0, 12: -1.57, 13: -1.57, 14: 0},
 }
-
-# 姿势到位速度：太快会甩、太慢用户以为没反应。900 步/秒约 0.5 s 走完半个行程。
-POSE_SPEED = 900
-
 
 def pose_ticks(name: str, directions: dict[int, int] | None = None,
                leg_ids_mirrored: bool = False) -> list[int]:
@@ -137,6 +134,7 @@ class Module(BaseModule):
         self._draft.setdefault("items", {})
         self._draft.setdefault("writes", [])
         self._session: dict | None = None
+        self._pose_move: PoseMove | None = None
         self._center_ticket = None
         self._calib: dict = _load_json(self.calib_path, {})
         if self._calib:
@@ -180,6 +178,8 @@ class Module(BaseModule):
             "reason": "当前驱动未提供维护配置，请更新驱动和 robotd" if self._session else "请先接管舵机总线"}
         snap["maintenance"] = maintenance
         snap["capabilities"] = {
+            "feedback_pose": all(callable(getattr(part, method, None)) for method in
+                                 ("servo_pose_limits", "read_all", "write_goal_batch")),
             "single_goal": callable(getattr(part, "servo_goal", None)),
             "center": maintenance.get("available") is True and maintenance.get("capabilities", {}).get("center") is True,
         }
@@ -734,30 +734,50 @@ class Module(BaseModule):
         return {"ok": True, **result}
 
     # ---------------- 官方姿势 ----------------
+    def interrupt_pose(self) -> bool:
+        if self._pose_move is None:
+            return False
+        self._pose_move.interrupt(handoff=True)
+        return True
+
     async def _pose(self, args: dict) -> dict:
         self._need_session()
         name = str(args.get("name") or args.get("pose") or "")
-        snapshot = self.hal.snapshot_servos() or {}
-        profile = snapshot.get("maintenance") or {}
-        if profile.get("available") is True and (
-                profile.get("layout_id") != "microduck-15" or set(self._joint_names()) != set(JOINT_IDS)
+        profile = (self.hal.snapshot_servos() or {}).get("maintenance") or {}
+        if (profile.get("available") is not True or profile.get("layout_id") != "microduck-15"
+                or set(self._joint_names()) != set(JOINT_IDS)
                 or profile.get("target") != CENTER or profile.get("ticks_per_turn") != 4096):
             raise unsupported("当前设备与此官方姿势的机械布局或刻度不同")
+        if self.ctx.hub.estop["state"] == "pending":
+            raise denied("正在卸力，请稍后重新选择姿势")
+        move = self._pose_move = PoseMove(self.hal)
+        worker = asyncio.create_task(self._execute_pose(move, name))
+        try:
+            # Drain in-flight threaded driver I/O before releasing the servo lock on disconnect.
+            result = await asyncio.shield(worker)
+            move.check()
+            return result
+        except asyncio.CancelledError:
+            move.interrupt()
+            await asyncio.gather(worker, return_exceptions=True)
+            raise
+        finally:
+            self._pose_move = None
+
+    async def _execute_pose(self, move, name):
+        snapshot = await self.hal.read_all()
+        move.check()
         directions = {int(row["id"]): row.get("model_direction") for row in snapshot.get("items", [])}
-        if snapshot.get("source") == "robotd" and any(directions.get(sid) not in (-1, 1) for sid in JOINT_IDS):
+        simulated = snapshot.get("source") == "sim"
+        if not simulated and any(directions.get(sid) not in (-1, 1) for sid in JOINT_IDS):
             raise unsupported("robotd 尚未提供完整关节方向，请更新配套版本；不能猜测方向执行姿势")
-        ticks = pose_ticks(name, directions if snapshot.get("source") == "robotd" else None,
+        ticks = pose_ticks(name, None if simulated else directions,
                            snapshot.get("leg_ids_mirrored") is True)
         goals = dict(zip(JOINT_IDS, ticks))
-        # 先加力再下目标：反过来会看到"先塌一下再抬起来"
-        await self.hal.servo_torque(True)
-        sync = getattr(self.hal, "write_goal_batch", None)
-        if sync:
-            await sync(goals, POSE_SPEED)
-        else:
-            await self.hal.servo_sync_goal(goals)
-        self.log_event(f"到「{name}」姿势（{POSE_SPEED} 步/秒）")
-        return {"ok": True, "pose": name, "goals": {str(k): v for k, v in goals.items()},
+        positions = await move.run(goals)
+        self.log_event(f"已确认 15 颗舵机到达「{name}」姿势")
+        return {"ok": True, "confirmed": True, "pose": name, "positions": positions,
+                "goals": {str(k): v for k, v in goals.items()},
                 "speed": POSE_SPEED}
 
     async def _torque(self, args: dict) -> dict:
@@ -774,7 +794,7 @@ class Module(BaseModule):
     # ---------------- 停止 ----------------
     async def _stop(self, args: dict) -> dict:
         self._need_session()
-        snap = self.hal.snapshot_servos() or {}
+        snap = await self.hal.read_all()
         items = snap.get("items") or []
         if not items:
             items = [await self.hal.servo_read(sid) for sid in self._joint_names()]

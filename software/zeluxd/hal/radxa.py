@@ -23,7 +23,7 @@ import anyio
 from .base import JOINT_IDS, Hal
 from .power import MAX_SAMPLE_AGE_S, fuel_gauge, maintenance_battery, robotd_battery
 from ..audio_playback import speak_espeak
-from ..errors import ZeluxError
+from ..errors import ZeluxError, hardware
 from ..servo_mapping import mirror_leg_id
 from ..robotd_motion import RobotdMotion
 try:
@@ -247,6 +247,12 @@ class RadxaHal(Hal):
 
     async def read_all(self) -> dict:
         return await self._servo_driver().read_all()
+
+    async def servo_pose_limits(self, sid: int) -> tuple[int, int]:
+        reader = getattr(self._servo_driver(), "servo_pose_limits", None)
+        if reader is None:
+            raise hardware("当前舵机驱动无法核对姿势限位，请更新配套的舵机驱动")
+        return await reader(sid)
 
     async def write_goal_batch(self, goals: dict[int, int], speed=None) -> None:
         return await self._servo_driver().write_goal_batch(goals, speed)

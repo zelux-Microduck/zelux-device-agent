@@ -141,10 +141,8 @@ class SimHal(Hal):
     async def servo_torque(self, on: bool, ids: list[int] | None = None) -> None:
         for sid in (ids or JOINT_IDS):
             if sid in self.torque:
-                self.torque[sid] = on
-        if not on:
-            for sid in self.pos:
                 self.goal[sid] = self.pos[sid]
+                self.torque[sid] = on
         await asyncio.sleep(0.05)
 
     async def servo_goal(self, sid: int, pos: int) -> dict:
@@ -157,6 +155,17 @@ class SimHal(Hal):
         for sid, val in goals.items():
             if sid in self.goal:
                 self.goal[sid] = float(self.clamp(val, 0, 4095))
+
+    async def servo_pose_limits(self, sid: int) -> tuple[int, int]:
+        return 0, 4095
+
+    async def read_all(self) -> dict:
+        if not self.bus_taken:
+            raise ValueError("模拟舵机维护会话未接管")
+        return {"source": "sim", "items": [await self.servo_read(sid) for sid in JOINT_IDS]}
+
+    async def write_goal_batch(self, goals: dict[int, int], speed: int) -> None:
+        await self.servo_sync_goal(goals)
 
     async def pose(self, name: str) -> None:
         poses = {

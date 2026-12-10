@@ -259,13 +259,17 @@ class Hub:
         if mod_name == "ai" and action in ("listen", "stop", "cancel", "voice_stop"):
             return await mod.cmd(action, args)
         lock = self.locks.setdefault(mod_name, asyncio.Lock())
-        if lock.locked():
+        preempt = mod_name in ("servos", "servo") and (
+            op == "stop" or (op == "torque" and args.get("on") is False)
+            or (op == "bus" and args.get("op") == "release"))
+        if lock.locked() and not (preempt and mod.interrupt_pose()):
             raise ZeluxError(f"{mod_name} 正在处理上一个请求", "busy")
+        previous_estop = self.estop
         async with lock:
             result = await mod.cmd(op, args)
         # 急停之后要能重新握持：用户明确让舵机使能/摆姿势，就等于重新接管了控制权。
         # 不在这里复位的话，一次急停会让避障和语音动作永久失效（只能重启）。
-        if self.estop["state"] == "confirmed" and mod.name in ("servos", "servo"):
+        if self.estop is previous_estop and self.estop["state"] == "confirmed" and mod.name in ("servos", "servo"):
             if op in ("pose", "torque") and args.get("on", True) is not False:
                 self.estop = {"state": "ready", "why": ""}
                 log.info("急停已复位：舵机重新使能")
@@ -287,6 +291,9 @@ class Hub:
                     log.exception("AI 会话断线清理失败")
 
     async def relax(self) -> dict:
+        servos = self.modules.get("servos")
+        if servos is not None:
+            servos.interrupt_pose()
         pad = self.modules.get("pad")
         if callable(getattr(pad, "inhibit", None)):
             pad.inhibit("已请求急停，请勿自动恢复驾驶")
