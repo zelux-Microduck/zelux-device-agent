@@ -2,12 +2,13 @@ import copy
 import json
 import tempfile
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from zeluxd.errors import ZeluxError
-from zeluxd.modules.hardware import Module, load_catalog, atomic_json, playback_device
+from zeluxd.modules.hardware import Module, load_catalog, atomic_json, playback_device, audio_route, hardware_lock
 from zeluxd.modules.fan import Module as FanModule
 
 
@@ -46,9 +47,10 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         self.driver = Driver()
         self.speaker = SimpleNamespace(
             playback_device="plughw:CARD=test,DEV=1", status=AsyncMock(return_value={"available": True}),
-            set_volume=AsyncMock(), set_muted=AsyncMock(), play_test=AsyncMock())
+            set_volume=AsyncMock(), set_muted=AsyncMock(), test_signal=AsyncMock(return_value=({}, b"test-wave")))
         self.ctx = SimpleNamespace(config=SimpleNamespace(state_dir=self.root / "state", hardware_root=self.root),
-            hal=SimpleNamespace(fan=self.driver, get_speaker=AsyncMock(return_value=self.speaker)), hub=SimpleNamespace(modules={}))
+            hal=SimpleNamespace(fan=self.driver, get_speaker=AsyncMock(return_value=self.speaker)),
+            hub=SimpleNamespace(modules={}, audio=SimpleNamespace(play_wav=AsyncMock())))
         self.module = Module(self.ctx)
         self.ctx.hub.modules["hardware"] = self.module
         self.topology = {"schema": "zelux.hardware-topology/v1", "hats": [{"id": "hat-1", "profile_id": "elec-rpi-robot-hat-d1",
@@ -94,7 +96,8 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
         await self.module.cmd("speaker_mute", {"muted": True})
         self.speaker.set_muted.assert_awaited_once_with(True)
         await self.module.cmd("speaker_test", {})
-        self.speaker.play_test.assert_awaited_once_with()
+        self.speaker.test_signal.assert_awaited_once_with()
+        self.ctx.hub.audio.play_wav.assert_awaited_once_with(b"test-wave", kind="test")
 
         self.ctx.config.mode = "sim"
         self.assertIsNone(await playback_device(self.ctx))
@@ -106,7 +109,30 @@ class HardwareTopologyTests(unittest.IsolatedAsyncioTestCase):
             await self.module.cmd("speaker_test", {})
         with self.assertRaisesRegex(ZeluxError, "主控身份或档案已变化"):
             await playback_device(self.ctx)
-        self.speaker.play_test.assert_awaited_once_with()
+        self.speaker.test_signal.assert_awaited_once_with()
+
+    async def test_microphone_select_persists_only_after_routing_succeeds(self):
+        self.install_speaker_profile()
+        await self.commit({"topology": {**self.topology, "bindings": []}})
+        inputs = SimpleNamespace(default="mk1", apply=AsyncMock(), describe=lambda s: {"channel": s},
+                                 options=lambda: [{"id": "mk1", "name": "MK1"}, {"id": "j2", "name": "J2"}])
+        self.speaker.inputs = inputs
+        @asynccontextmanager
+        async def reconfigure(*, force):
+            self.assertTrue(force)
+            self.assertFalse(hardware_lock(self.ctx).locked())
+            yield
+        self.ctx.hub.audio.reconfigure_capture = reconfigure
+        self.assertEqual((await self.module.cmd("microphone_status", {}))["microphone"]["source"], "mk1")
+        inputs.apply.assert_not_called()
+        await self.module.cmd("microphone_select", {"source": "j2"})
+        await audio_route(self.ctx, "capture")
+        inputs.apply.assert_awaited_with("j2")
+        with patch("zeluxd.modules.hardware.atomic_json", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(ZeluxError, "disk full"):
+                await self.module.cmd("microphone_select", {"source": "mk1"})
+        self.assertEqual([c.args for c in inputs.apply.await_args_list[-2:]], [("mk1",), ("j2",)])
+        self.assertEqual((await self.module.cmd("microphone_status", {}))["microphone"]["source"], "j2")
 
     async def test_applied_hat_notifies_deployment_and_reads_boot_status(self):
         self.install_speaker_profile()

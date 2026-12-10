@@ -1,47 +1,67 @@
+"""Consumers deliver decoded PCM to the host owner. No real sound device is needed."""
 import asyncio
-import logging
-import os
+from contextlib import asynccontextmanager
+import io
+import json
+import struct
 from pathlib import Path
+import queue
 import tempfile
-from types import SimpleNamespace
+from time import perf_counter
 import unittest
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+import wave
 
-from skills.music import handler as music
 from zeluxd import audio_playback
 from zeluxd.errors import ZeluxError
-from zeluxd.hal.radxa import RadxaHal
-from zeluxd.modules import ai
+from zeluxd.host_audio import HostAudio
+from zeluxd.tests.test_host_audio import Device
+from zeluxd.voice_capture import ac_rms
+from zeluxd.tests.test_skills import FakeLLM, REAL_SKILLS, make_module
 
 
-PCM = "plughw:CARD=sample,DEV=2"
+def wav_bytes():
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(b"\0\1" * 2400)
+    return buf.getvalue()
 
 
-class PlayerRoutingTest(unittest.TestCase):
-    def test_commands_keep_player_options_and_override_only_the_child(self):
-        with patch.dict(os.environ, {"SDL_AUDIO_DEVICE_NAME": "HDMI", "AUDIODEV": "other"}), \
-                patch.object(audio_playback.subprocess, "Popen") as spawn:
-            for player in ("mpv", "ffplay", "aplay"):
-                with self.subTest(player=player):
-                    command = [player, "input.wav"]
-                    audio_playback.start_player(command, None)
-                    self.assertEqual(spawn.call_args.args[0], command)
-                    self.assertIsNone(spawn.call_args.kwargs["env"])
-                    audio_playback.start_player(command, PCM)
-                    args = spawn.call_args.args[0]
-                    if player == "mpv":
-                        self.assertIn(f"--audio-device=alsa/{PCM}", args)
-                    elif player == "aplay":
-                        self.assertEqual(args[1:3], ["-D", PCM])
-                    else:
-                        env = spawn.call_args.kwargs["env"]
-                        self.assertEqual(env["AUDIODEV"], PCM)
-                        self.assertEqual(env["SDL_AUDIODRIVER"], "alsa")
-                        self.assertNotIn("SDL_AUDIO_DEVICE_NAME", env)
-                    self.assertEqual(args[-1], "input.wav")
-            self.assertEqual(os.environ["AUDIODEV"], "other")
-            with self.assertRaises(ValueError):
-                audio_playback.start_player(["paplay", "input.wav"], PCM)
+class Audio:
+    def __init__(self):
+        self.opened = asyncio.Event()
+        self.audio = asyncio.Queue()
+        self.wav = []
+        self.dialog = False
+        self.failed = False
+
+    def status(self):
+        return {"capture_available": not self.failed, "capture_error": "不可用" if self.failed else ""}
+
+    def set_dialog_active(self, state):
+        self.dialog = state
+
+    def cancel(self, kind):
+        pass
+
+    @asynccontextmanager
+    async def capture(self, *, mode, strict):
+        assert mode == "mono" and strict
+        self.opened.set()
+        yield self
+
+    async def read(self):
+        data = await self.audio.get()
+        if isinstance(data, Exception):
+            raise data
+        return data
+
+    async def play_wav(self, data, *, kind, on_started=None):
+        assert kind == "speech"
+        self.wav.append(data)
+        if on_started:
+            on_started()
 
 
 class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
@@ -49,157 +69,479 @@ class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-        self.mod = SimpleNamespace(
-            ctx=object(), _loop=asyncio.get_running_loop(), _stop_flag=asyncio.Event(),
-            log=logging.getLogger("test.audio"),
-            config=SimpleNamespace(state_dir=self.root, models_dir=self.root),
-            skill_cfg=lambda _: {}, cfg={}, hal=Mock(),
-        )
-        self.pipeline = ai.Pipeline(self.mod)
+        self.mod, self.hal, self.hub = make_module(self.root, REAL_SKILLS)
+        self.audio = self.hub.audio = Audio()
+        self.pipe = self.mod.pipeline
+        self.mod._loop = asyncio.get_running_loop()
+        self.mod.registry.load_all()
+        self.mod.llm = FakeLLM()
+        self.pipe.runtime.probe.update(asr="sherpa", tts="resident")
+        self.pipe.runtime.recognize = AsyncMock(return_value="现在几点了")
+        self.addAsyncCleanup(self.pipe.stop)
 
-    async def test_music_resolves_each_spawn_including_next_and_keeps_stop_available(self):
-        song_dir = self.root / "music"
-        song_dir.mkdir()
-        (song_dir / "one.wav").touch()
-        (song_dir / "two.wav").touch()
-        ctx = ai.SkillContext(self.mod, SimpleNamespace(id="music"))
-        with patch.object(music, "_which", return_value="mpv"):
-            player = music._Player(ctx)
-        with patch.object(music, "threading", Thread=Mock()), \
-                patch.object(ai.hardware, "playback_device", new_callable=AsyncMock) as route, \
-                patch.object(ai, "start_player") as spawn:
-            route.side_effect = [None, PCM, ZeluxError("扬声器不可用", "unavailable")]
-            await asyncio.to_thread(player.play)
-            self.assertIsNone(spawn.call_args.args[1])
-            first = spawn.return_value
-            first.wait.return_value = 0
-            await asyncio.to_thread(player._watch, first)
-            self.assertEqual(spawn.call_args.args[1], PCM)
-            self.assertEqual(player.track.stem, "two")
-            with self.assertRaisesRegex(ZeluxError, "扬声器不可用"):
-                await asyncio.to_thread(player.next)
-            player.stop()
-            self.assertEqual(spawn.call_count, 2)
-            self.assertEqual(route.await_count, 3)
-            self.assertTrue(player.stopped)
+    async def listen(self, owner, request, on, cancel=False):
+        return await self.mod.cmd("listen", {"_client_session": owner, "request_id": request,
+                                             "on": on, "cancel": cancel})
 
-    async def test_blocked_tts_route_never_invokes_hal_or_piper(self):
-        with patch.object(ai.hardware, "playback_device", side_effect=ZeluxError("未部署")), \
-                patch.object(self.pipeline, "capabilities") as cap, \
-                patch.object(self.pipeline, "_play_piper", new_callable=AsyncMock) as piper:
+    async def test_ptt_performs_one_local_turn_without_key_and_retries_after_hw_error(self):
+        self.audio.failed = True
+        cap = self.mod.state()["ai"]["capture"]
+        self.assertTrue(cap["available"])
+        self.assertFalse(cap["mic_available"])
+        self.assertTrue((await self.listen("alice", "one", True))["accepted"])
+        await self.audio.opened.wait()
+        self.audio.audio.put_nowait(b"\0\1" * 2400)
+        while not self.audio.audio.empty():
+            await asyncio.sleep(0)
+        task = self.pipe.capture.task
+        await self.listen("alice", "one", False)
+        await task
+        await asyncio.sleep(0)
+        self.assertFalse(self.audio.dialog)
+        self.assertFalse((await self.listen("alice", "one", False))["accepted"])
+        self.assertEqual(self.hub.names().count("ai.asr_final"), 1)
+        self.assertEqual(self.hub.names().count("ai.reply"), 1)
+        self.assertEqual(self.mod.llm.calls, 0)
+        self.assertIn("点", self.hal.said[-1])
+
+    async def test_mic_dc_offset_does_not_bias_vad_or_modify_audio(self):
+        def frame(dc, amplitude):
+            return struct.pack("<hh", dc - amplitude, dc + amplitude) * 160
+        self.assertEqual(ac_rms(b""), 0)
+        for dc in (2340, -29000, 0):
+            for amplitude in (0, 55, 82, 400):
+                self.assertEqual(ac_rms(frame(dc, amplitude)), amplitude)
+        quiet, voice = frame(2340, 55), frame(2340, 400)
+        # An onset after >12 quiet frames retains exactly the 12-frame pre-roll.
+        # Real silence after the last voiced frame ends this utterance in 550 ms.
+        for chunk in [quiet] * 15 + [voice] * 5 + [quiet] * 28 + [voice]:
+            self.audio.audio.put_nowait(chunk)
+        result = await asyncio.wait_for(self.pipe.capture._utterance(automatic=True), 1)
+        self.assertEqual(result, quiet * 12 + voice * 5 + quiet * 28)
+        self.assertEqual(self.audio.audio.get_nowait(), voice)
+
+    async def test_competing_disconnected_and_late_sessions(self):
+        await self.listen("a", "x", True)
+        await self.audio.opened.wait()
+        with self.assertRaises(ZeluxError) as err:
+            await self.listen("b", "y", True)
+        self.assertEqual(err.exception.code, "busy")
+        await self.mod.disconnect_session("b")
+        self.assertEqual(self.pipe.capture.session, "x")
+        await self.mod.disconnect_session("a")
+        await self.listen("b", "z", True)
+        self.assertFalse((await self.listen("a", "x", False, True))["accepted"])
+        await self.listen("b", "z", False, True)
+        if self.pipe.capture.task:
+            await asyncio.gather(self.pipe.capture.task, return_exceptions=True)
+        self.pipe.runtime.recognize.assert_not_awaited()
+        self.assertFalse(self.audio.dialog)
+
+    async def test_wake_with_no_question_waits_seven_seconds_and_skips_recognition(self):
+        tail, quiet = struct.pack("<hh", 1000, 3000) * 160, bytes(640)
+        elapsed = 0
+        async def read():
+            nonlocal elapsed
+            elapsed += 0.02
+            return tail if elapsed < 0.18 else quiet
+        self.audio.read = read
+        with patch("zeluxd.voice_capture.time") as clock:
+            clock.monotonic.side_effect = lambda: elapsed
+            await self.pipe.capture._dialog("keyword-only", "@wake", None)
+        self.assertAlmostEqual(elapsed, 7, delta=0.021)
+        self.pipe.runtime.recognize.assert_not_awaited()
+        self.assertNotIn("ai.reply", self.hub.names())
+
+    async def test_question_spoken_continuously_after_wake_preserves_its_onset(self):
+        soft, loud, quiet = struct.pack("<hh", -400, 400) * 160, struct.pack("<hh", -800, 800) * 160, bytes(640)
+        frames = [soft] * 8 + [quiet] * 3 + [loud] * 26 + [quiet] * 28
+        for frame in frames:
+            self.audio.audio.put_nowait(frame)
+        pcm = await asyncio.wait_for(self.pipe.capture._utterance(True, after_wake=True), 1)
+        self.assertEqual(pcm, b"".join(frames))
+
+    async def test_followup_rejects_adc_open_clicks_then_hears_question_or_returns_to_wake(self):
+        quiet = struct.pack("<hh", 2290, 2390) * 160
+        click = struct.pack("<h", 30000) + struct.pack("<h", 2340) * 319
+        word = struct.pack("<hh", 1400, 3200) * 160
+        # Every reopen has a two-frame transient. Only the first two turns contain a question.
+        inputs = [
+            [quiet] * 8 + [word] * 5,
+            [click] * 2 + [quiet] * 35 + [word] * 5,
+            [click] * 2 + [quiet] * 32 + [click] + [quiet] * 40 + [click] * 2,
+        ]
+        counts = []
+        @asynccontextmanager
+        async def capture(*, mode, strict):
+            self.assertTrue(strict)
+            counts.append(0)
+            yield self.audio
+        async def read():
+            block = counts[-1]
+            counts[-1] += 1
+            sequence = inputs[len(counts)-1]
+            return sequence[block] if block < len(sequence) else quiet
+        self.audio.capture = capture
+        self.audio.read = read
+        self.pipe.runtime.recognize.side_effect = ["现在几点", "今天几号"]
+        with patch("zeluxd.voice_capture.time") as clock:
+            clock.monotonic.side_effect = lambda: sum(counts) * .02
+            clock.perf_counter.side_effect = perf_counter
+            self.pipe.capture.command(True, "@wake", "followup")
+            await asyncio.wait_for(self.pipe.capture.task, 2)
+        self.assertEqual(self.pipe.runtime.recognize.await_count, 2)
+        second, _ = self.pipe.runtime.recognize.await_args_list[1].args
+        self.assertEqual(second, quiet * 12 + word * 5 + quiet * 28)
+        self.assertEqual(self.hub.names().count("ai.reply"), 2)
+        self.assertEqual(self.hub.names().count("ai.wake_ready"), 1)
+        self.assertNotIn("ai.error", self.hub.names())
+        self.assertAlmostEqual(counts[2] * .02, 7, delta=.021)
+        self.assertFalse(self.pipe.capture.session)
+        self.assertFalse(self.audio.dialog)
+
+    async def test_cue_and_single_switching_click_do_not_claim_short_question(self):
+        async def echo(pcm, rate, channels, kind, on_started):
+            self.assertEqual((rate, channels, kind, len(pcm)), (16000, 1, "effect", 4480))
+            on_started()
+            for i in range(0, len(pcm), 640):
+                self.audio.audio.put_nowait(pcm[i:i+640])
+                await asyncio.sleep(.002)
+        self.audio.play_pcm = echo
+        capture = self.pipe.capture
+        self.pipe.runtime.recognize.return_value = "再见"
+        with self.assertLogs(self.mod.log, level="INFO") as log:
+            capture.command(True, "@wake", "cue-ack")
+            dialog = capture.task
+            self.assertEqual(self.mod.state()["ai"]["capture"]["phase"], "wake_feedback")
+            async with asyncio.timeout(1):
+                while "ai.wake_ready" not in self.hub.names():
+                    await asyncio.sleep(.005)
+            self.assertEqual(self.hub.events[-1], ("ai.wake_ready", {"session_id": "cue-ack", "cue": "written"}))
+            self.assertTrue(capture.listening)
+            quiet = bytes(640)
+            click = struct.pack("<h", 28000) + bytes(638)
+            word = struct.pack("<hh", -800, 800) * 160
+            for frame in [quiet] * 7 + [click] + [quiet] * 32 + [word] * 5 + [quiet] * 28:
+                self.audio.audio.put_nowait(frame)
+            await asyncio.wait_for(dialog, 1)
+        self.pipe.runtime.recognize.assert_awaited_once_with(quiet * 12 + word * 5 + quiet * 28, "sherpa")
+        diagnostic = "\n".join(line for line in log.output if "voice.wake" in line)
+        self.assertIn("feedback=written", diagnostic)
+        self.assertIn("first_turn=captured", diagnostic)
+        self.assertIn("asr=nonempty", diagnostic)
+        self.assertNotIn("再见", diagnostic)
+
+    async def test_immediate_question_overlapping_feedback_keeps_voice_and_removes_tone(self):
+        drained = asyncio.Event()
+        word = struct.pack("<hh", -750, 750) * 160
+        async def echo_and_talk(pcm, rate, channels, kind, on_started):
+            on_started()
+            for i in range(0, len(pcm), 640):
+                mixed = [v + (-750 if j % 2 == 0 else 750) for j, (v,) in
+                         enumerate(struct.iter_unpack("<h", pcm[i:i+640]))]
+                self.audio.audio.put_nowait(struct.pack("<320h", *mixed))
+                await asyncio.sleep(.003)
+            drained.set()
+        self.audio.play_pcm = echo_and_talk
+        turn = asyncio.create_task(self.pipe.capture._utterance(True, after_wake=True))
+        await asyncio.wait_for(drained.wait(), 1)
+        for frame in [word] * 6 + [bytes(640)] * 28:
+            self.audio.audio.put_nowait(frame)
+            await asyncio.sleep(.001)
+        pcm = await asyncio.wait_for(turn, 1)
+        self.assertGreaterEqual(len(pcm), (7 + 6 + 28) * 640)
+        for i in range(7):
+            self.assertGreater(ac_rms(pcm[i*640:(i+1)*640]), 450)
+            self.assertLess(ac_rms(pcm[i*640:(i+1)*640]), 1500)
+
+    async def test_stalled_output_times_out_and_stop_during_cue_releases_capture(self):
+        began, ended = asyncio.Event(), asyncio.Event()
+        async def stuck(*args, **kwargs):
+            began.set()
             try:
-                for mode in ("text", "piper"):
-                    cap.return_value = {"tts": {"mode": mode}}
-                    result = await self.pipeline.say("测试")
-                    self.assertEqual((result["engine"], result["reason"]), ("error", "未部署"))
-                piper.assert_not_called()
-                self.mod.hal.speak.assert_not_called()
+                await asyncio.Future()
             finally:
-                await self.pipeline.stop()
+                ended.set()
+        self.audio.play_pcm = stuck
+        capture = self.pipe.capture
+        with patch("zeluxd.voice_capture._CUE_TIMEOUT", .025):
+            capture.command(True, "@wake", "slow")
+            await asyncio.wait_for(ended.wait(), 1)
+            async with asyncio.timeout(1):
+                while not capture.listening:
+                    await asyncio.sleep(.005)
+            self.assertIn(("ai.wake_ready", {"session_id": "slow", "cue": "timeout"}), self.hub.events)
+            await self.mod.stop_voice("alice")
+        began.clear()
+        ended.clear()
+        capture.command(True, "@wake", "interrupt")
+        await asyncio.wait_for(began.wait(), 1)
+        await self.mod.stop_voice("alice")
+        self.assertTrue(ended.is_set())
+        self.assertFalse(capture.session)
+        self.assertEqual(self.hub.names().count("ai.wake_ready"), 1)
+        self.pipe.runtime.recognize.assert_not_awaited()
 
-    async def test_ai_say_preserves_route_error_and_default_output(self):
-        self.mod.pipeline = self.pipeline
-        self.mod.hal.speak = AsyncMock(return_value=True)
-        with patch.object(ai.hardware, "playback_device", new_callable=AsyncMock) as route, \
-                patch.object(self.pipeline, "capabilities", return_value={"tts": {"mode": "text"}}):
-            route.side_effect = [ZeluxError("部署中", "not_ready"), None, PCM]
-            try:
-                with self.assertRaises(ZeluxError) as failed:
-                    await ai.Module.cmd(self.mod, "say", {"text": "测试"})
-                self.assertEqual((str(failed.exception), failed.exception.code), ("部署中", "not_ready"))
-                self.mod.hal.speak.assert_not_awaited()
-                await ai.Module.cmd(self.mod, "say", {"text": "默认输出"})
-                self.mod.hal.speak.assert_awaited_with("默认输出")
-                await ai.Module.cmd(self.mod, "say", {"text": "配置输出"})
-                self.mod.hal.speak.assert_awaited_with("配置输出", playback_device=PCM)
-            finally:
-                await self.pipeline.stop()
+    async def test_missing_frames_discard_entire_utterance(self):
+        await self.listen("a", "x", True)
+        await self.audio.opened.wait()
+        self.audio.audio.put_nowait(b"\0\1" * 2400)
+        self.audio.audio.put_nowait(ZeluxError("丢帧，请重说", "overrun"))
+        await self.pipe.capture.task
+        self.pipe.runtime.recognize.assert_not_awaited()
+        self.assertIn("ai.error", self.hub.names())
 
-    async def test_stop_waits_for_output_cleanup_and_skips_queued_speech(self):
-        speaking, cleaning, released = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    async def test_preempt_slow_model_by_starting_ptt(self):
+        processing = asyncio.Event()
+        async def slow(*args, **kw):
+            processing.set()
+            await asyncio.Future()
+        self.mod.llm.stream = slow
+        chat = asyncio.create_task(self.mod.cmd("chat", {"text": "聊几句", "_client_session": "a"}))
+        await processing.wait()
+        await self.listen("a", "take", True)
+        with self.assertRaises(ZeluxError) as err:
+            await asyncio.wait_for(chat, .5)
+        self.assertEqual(err.exception.code, "cancelled")
+        await self.mod.disconnect_session("a")
 
-        async def speak(*args, **kwargs):
-            speaking.set()
+    async def test_stop_waits_for_cleanup_and_skips_queued_speech(self):
+        started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        async def speak(text):
+            started.set()
             try:
                 await asyncio.Future()
             finally:
                 cleaning.set()
-                await released.wait()
+                await release.wait()
+        self.hal.speak = speak
+        active = self.pipe.say_nowait("第一句")
+        await started.wait()
+        queued = self.pipe.say_nowait("第二句")
+        stop = asyncio.create_task(self.pipe.stop())
+        await cleaning.wait()
+        self.assertFalse(stop.done())
+        self.assertTrue((await queued)["skipped"])
+        self.assertTrue((await self.pipe.say_nowait("停"))["skipped"])
+        release.set()
+        await stop
+        self.assertTrue((await active)["skipped"])
 
-        self.mod.hal.speak = AsyncMock(side_effect=speak)
-        with patch.object(ai.hardware, "playback_device", return_value=PCM), \
-                patch.object(self.pipeline, "capabilities", return_value={"tts": {"mode": "text"}}):
-            current = self.pipeline.say_nowait("第一句")
-            await asyncio.wait_for(speaking.wait(), 1)
-            queued = self.pipeline.say_nowait("第二句")
-            stopping = asyncio.create_task(self.pipeline.stop())
-            try:
-                await asyncio.wait_for(cleaning.wait(), 1)
-                self.assertFalse(stopping.done())
-                self.assertTrue((await queued)["skipped"])
-                self.assertTrue((await self.pipeline.say_nowait("停止时"))["skipped"])
-            finally:
-                released.set()
-                await asyncio.wait_for(stopping, 1)
-            self.assertTrue((await current)["skipped"])
-            self.mod.hal.speak.assert_awaited_once()
+    async def test_espeak_writes_stdout_then_submits_wav(self):
+        data = wav_bytes()
+        started = Mock()
+        with patch.object(audio_playback.shutil, "which", return_value="espeak-ng"), \
+                patch.object(audio_playback, "render", AsyncMock(return_value=data)) as render:
+            await audio_playback.speak_espeak("好", self.audio, on_started=started)
+            self.assertIn("--stdout", render.await_args.args[0])
+            started.assert_called_once()
+            self.assertEqual(self.audio.wav, [data])
 
-    async def test_piper_uses_selected_pcm_and_reaps_synth_if_output_fails(self):
-        with patch.object(self.pipeline, "capabilities", return_value={"tts": {"rate": 22050}}), \
-                patch.object(ai, "_which", side_effect=lambda name: name), \
-                patch.object(ai, "_newest", return_value=self.root / "model.onnx"), \
-                patch.object(ai.subprocess, "Popen") as synth, \
-                patch.object(ai, "start_player") as start:
-            synth.return_value.wait.return_value = 0
-            start.return_value.wait.return_value = 0
-            await self.pipeline._play_piper("测试", 0, Mock(), PCM)
-            cmd, device = start.call_args.args
-            self.assertEqual(device, PCM)
-            self.assertEqual(cmd, ["aplay", "-q", "-r", "22050", "-f", "S16_LE", "-t", "raw", "-"])
-            self.assertIs(start.call_args.kwargs["stdin"], synth.return_value.stdout)
-            synth.return_value.wait.return_value = 1
-            with self.assertRaisesRegex(RuntimeError, "Piper 语音合成失败"):
-                await self.pipeline._play_piper("测试", 0, Mock(), PCM)
-            start.side_effect = OSError("player gone")
-            with self.assertRaises(OSError):
-                await self.pipeline._play_piper("测试", 0, Mock(), PCM)
-            self.assertEqual(synth.return_value.kill.call_count, 3)
-            self.assertEqual(self.pipeline._procs, [])
+    async def test_wav_music_uses_decoder_stream_and_track_gain(self):
+        path = self.root / "track.wav"
+        path.write_bytes(wav_bytes())
+        received = bytearray()
+        async def play_stream(source, rate, channels, kind, on_started):
+            self.assertEqual((rate, channels, kind), (16000, 1, "music"))
+            on_started()
+            async for data in source:
+                received.extend(data)
+        self.audio.play_stream = play_stream
+        track = audio_playback.MusicTrack(self.audio, asyncio.get_running_loop(), path, 50)
+        await asyncio.wrap_future(track.done)
+        self.assertEqual(bytes(received), b"\x80\x00" * 2400)
 
-    async def test_edge_rechecks_route_after_synthesis(self):
-        edge = Mock()
-        edge.Communicate.return_value.save = AsyncMock()
-        with patch.dict("sys.modules", {"edge_tts": edge}), \
-                patch.object(ai, "_which", side_effect=lambda name: name if name == "ffplay" else None), \
-                patch.object(ai.hardware, "playback_device", new_callable=AsyncMock) as route, \
-                patch.object(ai, "start_player") as start:
-            route.side_effect = [PCM, ZeluxError("部署中", "unavailable")]
-            start.return_value.wait.return_value = 0
-            await self.pipeline._play_edge("测试", 0, Mock())
-            cmd, device = start.call_args.args
-            self.assertEqual((cmd[0], device), ("ffplay", PCM))
-            with self.assertRaises(ZeluxError):
-                await self.pipeline._play_edge("测试", 0, Mock())
-            self.assertEqual(start.call_count, 1)
-            self.assertEqual(edge.Communicate.return_value.save.await_count, 2)
+    async def test_model_and_voice_settings_do_not_leak_keys(self):
+        saved = await self.mod.cmd("config", {"save_cloud_preset": "工作", "api_key": "private_value"})
+        self.assertNotIn("private_value", str(saved))
+        await self.mod.cmd("config", {"api_key": "different"})
+        await self.mod.cmd("config", {"cloud_preset": "工作", "model_mode": "local"})
+        self.assertEqual(self.mod.cfg["api_key"], "private_value")
+        from zeluxd.modules.ai import LLMClient
+        llm = LLMClient(self.mod)
+        self.assertEqual(llm._url(), "http://127.0.0.1:18080/v1/chat/completions")
+        self.assertNotIn("Authorization", llm._headers())
+        await self.mod.handle_text("聊几句", conversation="a")
+        await self.mod.handle_text("再聊一句", conversation="a")
+        await self.mod.handle_text("讲个故事", conversation="b")
+        self.assertEqual([len(m) for m in self.mod.llm.messages], [2, 4, 2])
 
-    async def test_espeak_synthesizes_to_wav_for_explicit_device(self):
-        process = MagicMock(returncode=0)
-        process.wait = AsyncMock(return_value=0)
-        with patch("shutil.which", return_value="espeak-ng"), \
-                patch("asyncio.create_subprocess_exec", new_callable=AsyncMock, return_value=process) as spawn:
-            hal = RadxaHal.__new__(RadxaHal)
-            self.assertTrue(await hal.speak("测试", playback_device=PCM))
-            synth, play = spawn.await_args_list
-            self.assertIn("--stdout", synth.args)
-            self.assertEqual(play.args, ("aplay", "-D", PCM, "-q"))
-            self.assertIs(play.kwargs["stdin"], synth.kwargs["stdout"])
-            spawn.reset_mock()
-            self.assertTrue(await hal.speak("测试"))
-            self.assertEqual(spawn.await_count, 1)
-            self.assertNotIn("--stdout", spawn.await_args.args)
-            process.wait.side_effect = [0, 1]
-            with self.assertRaisesRegex(RuntimeError, "无法向所选扬声器播放"):
-                await hal.speak("测试", playback_device=PCM)
-        with patch("shutil.which", return_value=None):
-            self.assertFalse(await hal.speak("测试", playback_device=PCM))
+    async def test_reference_settings_import_once_preserving_existing_agent(self):
+        folder = self.mod.config.state_dir
+        (folder/"api-models.json").write_text(json.dumps({"active": "old", "presets": {"old": {
+            "name": "legacy", "base_url": "https://example.net", "model": "legacy", "api_key": "old-key"}}}), "utf8")
+        (folder/"voice-style.json").write_text('{"style":"roast"}', "utf8")
+        self.mod.save_store({"model": "mine", "api_key": "mine-key"})
+        upgraded, _, _ = make_module(self.root, REAL_SKILLS)
+        self.assertEqual((upgraded.cfg["model"], upgraded.cfg["api_key"]), ("mine", "mine-key"))
+        self.assertEqual(upgraded.cfg["voice_style"], "roast")
+        self.assertNotIn("old-key", str(upgraded.public_cfg()))
+        (folder/"voice-style.json").write_text('{"style":"normal"}', "utf8")
+        restarted, _, _ = make_module(self.root, REAL_SKILLS)
+        self.assertEqual(restarted.cfg["voice_style"], "roast")
+
+    async def test_wake_pauses_during_speech_and_ends_after_exit_phrase(self):
+        frames = asyncio.Queue()
+        frames_read = asyncio.Event()
+        class WakeSub:
+            async def read_frame(self):
+                value = await frames.get()
+                frames_read.set()
+                return value
+        @asynccontextmanager
+        async def capture(*, mode, strict):
+            self.assertFalse(strict)
+            yield WakeSub()
+        self.audio.capture = capture
+        self.audio.status = Mock(return_value={"speaking": True})
+        self.mod.cfg["wake_enabled"] = True
+        self.pipe.runtime.probe["wake"] = "sherpa-kws"
+        self.pipe.runtime.wake = AsyncMock(return_value=True)
+        self.pipe.runtime.recognize.side_effect = ["现在几点", "再见"]
+        self.pipe.capture._utterance = AsyncMock(return_value=b"\0\1" * 2400)
+        self.pipe.capture.configure()
+        frames.put_nowait((1, bytes(2560)))
+        await asyncio.wait_for(frames_read.wait(), .5)
+        self.pipe.runtime.wake.assert_not_awaited()
+        self.audio.status.return_value = {"speaking": False}
+        frames.put_nowait((2, bytes(2560)))
+        while not self.pipe.capture.task:
+            await asyncio.sleep(0)
+        await asyncio.wait_for(self.pipe.capture.task, 1)
+        self.assertEqual(self.hub.names().count("ai.wake"), 1)
+        self.assertEqual(self.hub.names().count("ai.reply"), 2)
+        self.assertEqual(self.mod.registry.get("datetime").calls, 1)
+        self.assertEqual(self.mod.llm.calls, 0)
+
+    async def wake_at_handoff(self):
+        incoming, devices = queue.Queue(), []
+        route = AsyncMock(return_value={"device": "fixture", "rate": 16000, "channels": 1})
+        def factory(selected, direction):
+            device = Device(selected, direction, incoming)
+            devices.append(device)
+            return device
+        audio = self.hub.audio = HostAudio(route, socket_path=False, pcm_factory=factory)
+        await audio.start()
+        self.addAsyncCleanup(audio.close)
+        self.addAsyncCleanup(self.pipe.capture.stop)
+        original = audio.capture
+        entering, allow, registered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        @asynccontextmanager
+        async def capture(*, mode, strict):
+            if strict:
+                entering.set()
+                await allow.wait()
+            async with original(mode=mode, strict=strict) as sub:
+                if strict:
+                    registered.set()
+                yield sub
+        audio.capture = capture
+        self.mod.cfg["wake_enabled"] = True
+        self.pipe.runtime.probe["wake"] = "sherpa-kws"
+        self.pipe.runtime.wake = AsyncMock(return_value=True)
+        self.pipe.capture.configure()
+        incoming.put(bytes(2560))
+        await asyncio.wait_for(entering.wait(), 2)
+        return audio, devices, route, incoming, allow, registered
+
+    async def test_wake_to_question_shares_pcm_without_an_external_subscriber(self):
+        audio, devices, route, incoming, allow, registered = await self.wake_at_handoff()
+        dialog = self.pipe.capture.task
+        monitor = self.pipe.capture.monitor
+        self.mod.cfg["wake_enabled"] = False
+        self.pipe.capture.configure()
+        await asyncio.sleep(0)
+        self.assertFalse(devices[0].closed)
+        allow.set()
+        await asyncio.wait_for(registered.wait(), 1)
+        await asyncio.gather(monitor, return_exceptions=True)
+        self.assertTrue(audio.status()["capture_active"])
+        self.assertEqual(sum(device.direction == "capture" for device in devices), 1)
+        self.assertEqual([call.args for call in route.await_args_list].count(("capture",)), 1)
+        self.pipe.runtime.recognize.return_value = "再见"
+        onset, quiet = struct.pack("<hh", -400, 400) * 160, bytes(640)
+        tail = struct.pack("<hh", -850, 850) * 160
+        for chunk in [tail] * 8 + [quiet] * 28 + [onset] * 5 + [quiet] * 28:
+            incoming.put(chunk)
+        await asyncio.wait_for(dialog, 3)
+        self.pipe.runtime.recognize.assert_awaited_once_with(quiet * 12 + onset * 5 + quiet * 28, "sherpa")
+        self.assertTrue(devices[0].closed)
+
+    async def test_stopping_during_wake_handoff_releases_last_subscriber(self):
+        audio, devices, _, _, _, _ = await self.wake_at_handoff()
+        await asyncio.wait_for(self.pipe.capture.stop(), 1)
+        self.assertFalse(audio.status()["capture_active"])
+        self.assertTrue(devices[0].closed)
+        self.pipe.runtime.recognize.assert_not_awaited()
+
+    async def test_motion_confirmation_is_bound_to_owner_and_not_replayed(self):
+        await self.mod.handle_text("点头", conversation="a")
+        await self.mod.handle_text("确认", conversation="b")
+        self.assertEqual(self.hal.goals, [])
+        await self.mod.disconnect_session("a")
+        response = await self.mod.handle_text("确认", conversation="a")
+        self.assertIn("没有待确认", response["speech"])
+
+    async def test_voice_stop_ends_only_owned_capture_and_preserves_other_services(self):
+        self.audio.cancel = Mock()
+        await self.listen("alice", "one", True)
+        await self.audio.opened.wait()
+        self.audio.cancel.reset_mock()
+        with self.assertRaises(ZeluxError) as err:
+            await self.mod.cmd("voice_stop", {"_client_session": "bob"})
+        self.assertEqual(err.exception.code, "busy")
+        self.assertEqual(self.pipe.capture.session, "one")
+        self.assertTrue((await self.mod.cmd("voice_stop", {"_client_session": "alice"}))["stopped"])
+        self.assertEqual(self.pipe.capture.session, "")
+        self.assertFalse(self.pipe._ending)
+        self.assertFalse(self.mod._stop_flag.is_set())
+        self.assertEqual(self.hal.moves, [])
+        self.audio.cancel.assert_not_called()
+
+    async def test_voice_stop_interrupts_slow_model_and_keeps_other_queued_speech(self):
+        active, utterances = asyncio.Event(), []
+        async def slow(text):
+            utterances.append(text)
+            if text == "alice":
+                active.set()
+                await asyncio.Future()
+            return True
+        self.hal.speak = slow
+        current = self.pipe.say_nowait("alice", owner="alice")
+        await active.wait()
+        skipped = self.pipe.say_nowait("alice second", owner="alice")
+        other = self.pipe.say_nowait("bob", owner="bob")
+        with self.assertRaises(ZeluxError) as err:
+            await self.mod.stop_voice("eve")
+        self.assertEqual(err.exception.code, "busy")
+        await self.mod.stop_voice("alice")
+        self.assertTrue((await current)["skipped"])
+        self.assertTrue((await skipped)["skipped"])
+        self.assertEqual((await other)["engine"], "hal")
+        self.assertEqual(utterances, ["alice", "bob"])
+        self.assertEqual(self.hal.moves, [])
+        streaming = asyncio.Event()
+        async def stream(*a, **kw):
+            streaming.set()
+            await asyncio.Future()
+        self.mod.llm.stream = stream
+        chat = asyncio.create_task(self.mod.cmd("chat", {"text":"聊聊天", "_client_session":"alice"}))
+        await streaming.wait()
+        await self.mod.stop_voice("alice")
+        with self.assertRaises(ZeluxError) as err:
+            await chat
+        self.assertEqual(err.exception.code, "cancelled")
+        self.assertEqual(self.hal.moves, [])
+
+    async def test_voice_stop_can_end_background_wake_without_stopping_monitor(self):
+        self.mod.cfg["wake_enabled"] = True
+        self.pipe.capture.configure()
+        monitor = self.pipe.capture.monitor
+        self.pipe.capture.command(True, "@wake", "wake-event")
+        await self.audio.opened.wait()
+        result = await self.mod.cmd("voice_stop", {"_client_session":"alice"})
+        self.assertTrue(result["stopped"])
+        self.assertFalse(monitor.done())
+        self.assertIs(self.pipe.capture.monitor, monitor)
+        self.assertFalse(self.audio.dialog)
+        self.assertEqual(self.hal.moves, [])

@@ -291,7 +291,7 @@ async def _run_cmd(client, msg: dict) -> None:
     cid = msg.get("id")
     name = str(msg.get("name", ""))
     args = msg.get("args") or {}
-    if name.startswith("pad.") and isinstance(args, dict):
+    if name.startswith(("pad.", "ai.")) and isinstance(args, dict):
         args = {**args, "_client_session": client.session_id}
     try:
         data = await asyncio.wait_for(hub.dispatch(name, args), timeout=float(msg.get("timeout", 30)))

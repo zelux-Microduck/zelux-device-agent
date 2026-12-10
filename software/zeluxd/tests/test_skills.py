@@ -223,7 +223,10 @@ class BuiltinSkillsTest(Base):
         这里曾经真的坏过：线程里 asyncio.get_event_loop() 拿不到循环，
         动作被静默丢弃，用户只听到"好，点个头"然后什么也没发生。
         """
-        await self.mod.handle_text("点个头")
+        proposal = await self.mod.handle_text("点个头")
+        self.assertTrue(proposal["data"]["confirmation_required"])
+        self.assertFalse(self.hal.goals)
+        await self.mod.handle_text("确认执行")
         for _ in range(40):
             if self.hal.goals:
                 break

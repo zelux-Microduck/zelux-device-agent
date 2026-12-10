@@ -18,6 +18,8 @@ User=zelux
 Group=zelux
 # robotd owns the IMU datagram socket and grants write access to its robot group.
 SupplementaryGroups=robot
+RuntimeDirectory=zelux-audio
+RuntimeDirectoryMode=0711
 # /opt/zelux/current → releases/<版本>，升级只切软链，进程跟着重启
 WorkingDirectory=/opt/zelux/current/software
 Environment=ZELUX_MODE=radxa

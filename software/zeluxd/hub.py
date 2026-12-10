@@ -102,6 +102,7 @@ class Hub:
         self.firmware_manager = None
         self.ctx = None
         self.imu_publisher = None
+        self.audio = None
 
     # ---------------- 组装 ----------------
     async def boot(self) -> None:
@@ -119,6 +120,15 @@ class Hub:
                                                 allow_untrusted=cfg.dev)
         self._load_modules()
         await self.hal.start()
+        if cfg.mode in ("linux", "radxa"):
+            from .host_audio import HostAudio
+            from .modules.hardware import audio_route
+
+            self.audio = HostAudio(lambda direction: audio_route(self.ctx, direction))
+            try:
+                await self.audio.start()
+            except (OSError, ZeluxError) as exc:
+                log.error("音频套接字启动失败，其他服务继续运行：%s", exc)
         if cfg.robotd_imu_publish:
             from .imu_publish import ImuPublisher
 
@@ -164,6 +174,8 @@ class Hub:
                 await m.stop()
             except Exception:
                 pass
+        if self.audio is not None:
+            await self.audio.close()
         if self.hal:
             if self.imu_publisher:
                 await self.imu_publisher.stop()
@@ -241,6 +253,11 @@ class Hub:
         mod = self.modules.get(mod_name)
         if not mod:
             raise ZeluxError(f"没有 {mod_name} 这个模块", "unsupported")
+        # Recording ownership is managed by the AI session. Releasing a button or
+        # closing a tab must also work while a long model request is in flight.
+        action = args.get("op") if op == "op" else op
+        if mod_name == "ai" and action in ("listen", "stop", "cancel", "voice_stop"):
+            return await mod.cmd(action, args)
         lock = self.locks.setdefault(mod_name, asyncio.Lock())
         if lock.locked():
             raise ZeluxError(f"{mod_name} 正在处理上一个请求", "busy")
@@ -255,12 +272,19 @@ class Hub:
         return result
 
     async def disconnect_client(self, session_id: str) -> None:
-        pad = self.modules.get("pad")
-        revoke = getattr(pad, "disconnect_session", None)
-        if callable(revoke):
-            lock = self.locks.setdefault("pad", asyncio.Lock())
-            async with lock:
-                await revoke(session_id)
+        disconnect_voice = getattr(self.modules.get("ai"), "disconnect_session", None)
+        voice = asyncio.create_task(disconnect_voice(session_id)) if callable(disconnect_voice) else None
+        try:
+            revoke = getattr(self.modules.get("pad"), "disconnect_session", None)
+            if callable(revoke):
+                async with self.locks.setdefault("pad", asyncio.Lock()):
+                    await revoke(session_id)
+        finally:
+            if voice is not None:
+                try:
+                    await voice
+                except Exception:
+                    log.exception("AI 会话断线清理失败")
 
     async def relax(self) -> dict:
         pad = self.modules.get("pad")

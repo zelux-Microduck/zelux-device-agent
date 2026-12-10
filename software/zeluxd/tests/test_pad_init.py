@@ -1,3 +1,4 @@
+import asyncio
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -5,9 +6,25 @@ from unittest.mock import AsyncMock, Mock
 from zeluxd.modules.pad import Module as Pad
 from zeluxd.robotd_motion import RobotdMotion
 from zeluxd.hal.radxa import RadxaHal
+from zeluxd.hub import Hub
 
 
 class PadInitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_releases_pad_while_voice_is_still_stopping(self):
+        release_voice, pad_released = asyncio.Event(), asyncio.Event()
+        async def stop_voice(_):
+            await release_voice.wait()
+        async def stop_pad(_):
+            pad_released.set()
+        hub = SimpleNamespace(modules={"ai": SimpleNamespace(disconnect_session=stop_voice),
+                                       "pad": SimpleNamespace(disconnect_session=stop_pad)}, locks={})
+        cleanup = asyncio.create_task(Hub.disconnect_client(hub, "tab"))
+        try:
+            await asyncio.wait_for(pad_released.wait(), 1)
+        finally:
+            release_voice.set()
+            await cleanup
+
     def make_pad(self):
         pad = object.__new__(Pad)
         pad._armed = False

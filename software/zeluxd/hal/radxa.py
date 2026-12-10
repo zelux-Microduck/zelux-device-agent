@@ -449,4 +449,4 @@ class RadxaHal(Hal):
         return self.camera.stream_url() if self.camera is not None else None
 
     async def speak(self, text: str, *, playback_device: str | None = None) -> bool:
-        return await speak_espeak(text, playback_device)
+        return await speak_espeak(text, self.ctx.hub.audio)

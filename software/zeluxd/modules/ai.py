@@ -1,44 +1,18 @@
-"""语音与对话模块：**技能优先，大模型兜底**。
-
-为什么这样分层（2 秒指标的来源）
---------------------------------
-RK3566 是 4 核 A55、没有 NPU，本地跑不了像样的语言模型；云端一次往返 600–1200 ms，
-再加 ASR 与 TTS，什么话都丢给大模型必然破 2 s。所以：
-
-1. **能确定答案的话不发给大模型**。时间、日期、计时、电量、动作、音乐、天气、快递
-   全部做成技能，正则命中即执行（0 次 LLM 往返，本地 1–5 ms 出答案）。
-2. 命中不了的才走 LLM，而且**流式**：第一句话一凑齐就送去 TTS。
-   用户感知的是"开口时间"（`tts_first`），不是整段生成时间。
-3. 每一段耗时都记下来（`t_vad_end / t_asr / t_skill / t_llm_first / t_tts_first`），
-   写进 `state.ai.latency_ms` 与 `state.ai.latency_breakdown`，
-   超 2000 ms 在日志里给出**具体**的降级建议。产品指标必须可观测、可追。
-
-协议（docs/10-架构与协议.md）：`state()` 返回 `{"ai": {...}}`，命令走 `ai.op`。
-契约里 `latency_ms` 是一个数字（开口耗时），这里额外给 `latency_breakdown` 存分段
-——新增字段不改协议版本，前端可以只用 `latency_ms`。
-
-安全
-----
-* `api_key` 只落 `state_dir/ai.json`，任何返回值一律打码 `sk-***`，日志里绝不出现。
-* 动作类技能只能通过 `ctx.move/pose/head` 走，模块统一限速，并且每一步都复查急停，
-  急停一按（`hub.estop != ready`）立刻停手、回中位。
-"""
+"""技能优先的对话模块，采集和播放均由主控音频服务调度。"""
 from __future__ import annotations
 
-import array
 import asyncio
 import base64
 import hashlib
 import importlib.util
 import json
 import logging
-import math
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -47,9 +21,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from ..audio_playback import start_player
+from ..audio_playback import MusicTrack
+from ..robotd_motion import RobotdMotion
+from ..voice_pipeline import VoicePipeline
+from .. import voice_settings
 from ..errors import ZeluxError, denied, unsupported
-from . import hardware
 from .base import BaseModule
 
 try:  # 有 httpx 就用（异步、连接复用），没有就退回 urllib + to_thread
@@ -74,15 +50,7 @@ DEFAULT_SYSTEM = (
     "先给结论，不要客套，不要念参数名。"
 )
 
-# 语音链路的采样参数（sherpa-onnx / arecord 用同一套）
 ASR_RATE = 16000
-CHUNK = 640                          # 16 kHz int16 单声道，20 ms 一帧
-VAD_RMS = 460                        # 能量门限：安静房间底噪约 150–300
-VAD_SILENCE_FRAMES = 25              # 500 ms 静音算说完了
-VAD_MIN_VOICE_FRAMES = 4             # 至少 80 ms 有声，防止咳嗽触发
-VAD_MAX_FRAMES = 700                 # 一句最长 14 s，超了强制收尾
-
-WAKE_LABEL = "小鸭小鸭"
 
 _SENT_END = "。！？!?；;\n"
 _ID_RE = re.compile(r"^[a-z][a-z0-9_\-]{1,31}$")
@@ -99,58 +67,6 @@ def _now() -> float:
 
 def _ms(t0: float) -> int:
     return int((time.perf_counter() - t0) * 1000)
-
-
-def _which(*names: str) -> str | None:
-    for n in names:
-        p = shutil.which(n)
-        if p:
-            return p
-    return None
-
-
-def _newest(d: Path, *patterns: str) -> Path | None:
-    """目录里最新的匹配文件。模型文件常带版本号，取最新的是最省事的约定。"""
-    best, best_m = None, -1.0
-    if not d.is_dir():
-        return None
-    for pat in patterns:
-        for p in d.glob(pat):
-            if not p.is_file():
-                continue
-            try:
-                m = p.stat().st_mtime
-            except OSError:
-                continue
-            if m > best_m:
-                best, best_m = p, m
-    return best
-
-
-def _rms(chunk: bytes) -> float:
-    """不进 numpy 也算得动：20 ms 只有 320 个采样点，A55 上微秒级。"""
-    if len(chunk) < 2:
-        return 0.0
-    samples = array.array("h")
-    samples.frombytes(chunk[: len(chunk) - len(chunk) % 2])
-    if not samples:
-        return 0.0
-    total = 0
-    for v in samples:
-        total += v * v
-    return math.sqrt(total / len(samples))
-
-
-def _to_float(chunk: bytes):
-    """sherpa-onnx 要 [-1,1] 的 float 采样；有 numpy 就走零拷贝。"""
-    try:
-        import numpy as np  # type: ignore
-
-        return np.frombuffer(chunk, dtype=np.int16).astype("float32") / 32768.0
-    except Exception:
-        samples = array.array("h")
-        samples.frombytes(chunk[: len(chunk) - len(chunk) % 2])
-        return [v / 32768.0 for v in samples]
 
 
 def _looks_json(text: str) -> bool:
@@ -430,18 +346,33 @@ class SkillContext:
         """排队播报，不阻塞（技能立刻返回，用户马上听到）。"""
         self._mod.schedule_say(str(text))
 
-    def start_player(self, command: list[str]) -> subprocess.Popen:
-        """Start a skill's player using the current hardware topology."""
+    def start_music(self, path, volume=70):
         loop = self._mod._loop
-        if loop is None or not loop.is_running() or self._mod._stop_flag.is_set():
-            raise SkillError("播放器已停止")
-        route = asyncio.run_coroutine_threadsafe(hardware.playback_device(self._mod.ctx), loop)
+        audio = self._mod.pipeline.capture.audio
+        if not audio or not loop or not loop.is_running() or self._mod._stop_flag.is_set():
+            raise SkillError("主控音乐播放服务不可用")
+        track = MusicTrack(audio, loop, path, volume)
         try:
-            device = route.result(timeout=SKILL_TIMEOUT)
+            track.started.result(timeout=2.5)
         except TimeoutError:
-            route.cancel()
-            raise SkillError("读取扬声器状态超时") from None
-        return start_player(command, device)
+            track.terminate()
+            raise SkillError("音乐启动超时，请检查解码器和扬声器") from None
+        return track
+
+    def start_player(self, command):
+        """Compatibility with skills passing a local file to one of the former players."""
+        if not command or len(command) < 2 or Path(command[0]).stem not in ("mpv", "ffplay", "aplay"):
+            raise SkillError("技能播放器需要本地音轨")
+        path = Path(command[-1])
+        if not path.is_file():
+            raise SkillError("找不到音轨")
+        volume = 100
+        for i, arg in enumerate(command[:-1]):
+            if arg.startswith("--volume="):
+                volume = int(arg.split("=", 1)[1])
+            elif arg == "-volume" and i+1 < len(command)-1:
+                volume = int(command[i+1])
+        return self.start_music(path, max(0, min(100, volume)))
 
     # ---------- 网络 ----------
     def http_get(self, url: str, timeout: float = HTTP_TIMEOUT,
@@ -674,22 +605,27 @@ class LLMClient:
     def __init__(self, mod: "Module") -> None:
         self.mod = mod
         self.log = mod.log
-        self._open_resp = None
+        self._requests = threading.BoundedSemaphore(2)
 
     # ---------- 组装 ----------
     @property
     def cfg(self) -> dict:
-        return self.mod.cfg
+        cfg = self.mod.cfg
+        if cfg.get("model_mode") == "local":
+            return {**cfg, "base_url": voice_settings.LOCAL_URL, "model": cfg["local_model"], "api_key": ""}
+        return cfg
 
     def _url(self, path: str = "/chat/completions") -> str:
         return str(self.cfg.get("base_url") or "").rstrip("/") + path
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self.cfg.get('api_key', '')}",
-                "Content-Type": "application/json"}
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.get("api_key"):
+            headers["Authorization"] = "Bearer " + self.cfg["api_key"]
+        return headers
 
     def ensure_ready(self) -> None:
-        if not self.cfg.get("api_key"):
+        if self.cfg.get("model_mode") != "local" and not self.cfg.get("api_key"):
             raise denied("还没填 AI 的 API key。去设置页填一下，填完技能和大模型就都能用了")
         if not self.cfg.get("base_url"):
             raise denied("还没填接口地址（base_url）")
@@ -717,8 +653,7 @@ class LLMClient:
             return "请求太密或额度用完了（429），等一会儿再试"
         if status >= 500:
             return f"AI 服务自己出错了（{status}），过一会儿再试"
-        snippet = (text or "")[:120].replace("\n", " ")
-        return f"AI 服务返回 {status}：{snippet}"
+        return f"AI 服务返回 HTTP {status}"
 
     # ---------- 流式 ----------
     async def stream(self, messages: list[dict], on_delta: Callable[[str], Any] | None = None,
@@ -769,55 +704,60 @@ class LLMClient:
 
     async def _stream_urllib(self, body: dict, timeout: float, feed: Callable) -> None:
         loop = asyncio.get_running_loop()
-        q: asyncio.Queue = asyncio.Queue()
+        q = asyncio.Queue(maxsize=12)
+        cancelled = threading.Event()
+        request = urllib.request.Request(self._url(), data=json.dumps(body).encode(),
+                                         headers=self._headers(), method="POST")
+        if not self._requests.acquire(blocking=False):
+            raise ZeluxError("上一次网络请求仍在结束，请稍后再试", "busy")
 
-        def worker() -> None:
-            resp = None
+        def send(kind, payload=None):
+            if cancelled.is_set():
+                return
+            put = q.put((kind, payload))
             try:
-                req = urllib.request.Request(self._url(), data=json.dumps(body).encode("utf-8"),
-                                             headers=self._headers(), method="POST")
-                resp = urllib.request.urlopen(req, timeout=timeout)
-                self._open_resp = resp
-                if resp.status >= 400:
-                    raw = resp.read().decode("utf-8", "replace")
-                    loop.call_soon_threadsafe(q.put_nowait,
-                                              ("error", ZeluxError(self._human_error(resp.status, raw), "failed")))
+                future = asyncio.run_coroutine_threadsafe(put, loop)
+            except RuntimeError:
+                put.close()
+                return
+            while not cancelled.is_set():
+                try:
+                    future.result(timeout=0.1)
                     return
-                for raw in resp:
-                    if self.mod._stop_flag.is_set():
-                        break
-                    delta = _sse_delta(raw.decode("utf-8", "replace").strip())
-                    if delta:
-                        loop.call_soon_threadsafe(q.put_nowait, ("delta", delta))
-            except urllib.error.HTTPError as exc:
-                raw = ""
-                try:
-                    raw = exc.read().decode("utf-8", "replace")
-                except Exception:
+                except TimeoutError:
                     pass
-                loop.call_soon_threadsafe(
-                    q.put_nowait, ("error", ZeluxError(self._human_error(exc.code, raw), "failed")))
-            except Exception as exc:
-                loop.call_soon_threadsafe(q.put_nowait, ("error", ZeluxError(_net_reason(exc), "failed")))
-            finally:
-                self._open_resp = None
-                try:
-                    resp and resp.close()
-                except Exception:
-                    pass
-                loop.call_soon_threadsafe(q.put_nowait, ("end", None))
+            future.cancel()
 
-        import threading
+        def worker():
+            try:
+                with urllib.request.urlopen(request, timeout=timeout) as response:
+                    for raw in response:
+                        if cancelled.is_set():
+                            return
+                        delta = _sse_delta(raw.decode("utf-8", "replace").strip())
+                        if delta:
+                            send("delta", delta)
+            except urllib.error.HTTPError as exc:
+                send("error", ZeluxError(self._human_error(exc.code, ""), "failed"))
+                exc.close()
+            except Exception as exc:
+                send("error", ZeluxError(_net_reason(exc), "failed"))
+            finally:
+                send("end")
+                self._requests.release()
 
         threading.Thread(target=worker, name="zelux-llm", daemon=True).start()
-        while True:
-            kind, payload = await q.get()
-            if kind == "delta":
-                await feed(payload)
-            elif kind == "error":
-                raise payload
-            else:
-                return
+        try:
+            while True:
+                kind, payload = await q.get()
+                if kind == "delta":
+                    await feed(payload)
+                elif kind == "error":
+                    raise payload
+                else:
+                    return
+        finally:
+            cancelled.set()
 
     # ---------- 一次性 ----------
     async def complete(self, messages: list[dict], timeout: float = 20.0,
@@ -874,527 +814,7 @@ def _net_reason(exc: Exception) -> str:
 
 
 # ================================================================ 语音链路
-class Pipeline:
-    """按可用性组装的语音链路：唤醒 → ASR → 技能/LLM → TTS。
-
-    每一级都允许缺：
-    * 唤醒：openwakeword 没有就退回"按住说话"（前端 PTT）+ VAD 自动断句；
-    * ASR：sherpa-onnx 本地流式 → 云端 ASR → unsupported（并告诉你怎么装）；
-    * TTS：piper（本地，~30 ms 起播）→ edge-tts → 只回文字。
-    """
-
-    def __init__(self, mod: "Module") -> None:
-        self.mod = mod
-        self.log = mod.log
-        self._cap: dict | None = None
-        self._cap_at = 0.0
-        self._q: asyncio.Queue | None = None
-        self._worker: asyncio.Task | None = None
-        self._speaking = False
-        self._procs: list[subprocess.Popen] = []
-        self._listen: asyncio.Task | None = None
-        self._listening = False
-        self._finish_now = False
-        self._rec_proc = None
-        self._recognizer = None
-        self._offline = False               # 离线模型要整段喂完再 decode，不能边喂边读
-        self._rec_tried = False
-        self._stream = None
-        self._last_partial = ""
-        self._wake = None
-
-    # ---------------- 探测 ----------------
-    def capabilities(self, force: bool = False) -> dict:
-        if self._cap is not None and not force and time.time() - self._cap_at < 15:
-            return self._cap
-        cap = {
-            "wake": self._probe_wake(),
-            "asr": self._probe_asr(),
-            "tts": self._probe_tts(),
-            "mic": {"mode": "arecord" if _which("arecord") else "none"},
-            "player": {"mode": "mpv" if _which("mpv") else
-                       ("ffplay" if _which("ffplay") else
-                        ("aplay" if _which("aplay") else "none"))},
-        }
-        self._cap, self._cap_at = cap, time.time()
-        return cap
-
-    def _probe_wake(self) -> dict:
-        model = _newest(self.mod.config.models_dir / "wake", "*.onnx", "*.tflite")
-        if importlib.util.find_spec("openwakeword") and model:
-            return {"mode": "openwakeword", "label": WAKE_LABEL, "model": model.name}
-        why = ("没装 openwakeword" if not importlib.util.find_spec("openwakeword")
-               else "var/models/wake/ 里没有唤醒词模型")
-        return {"mode": "ptt", "label": WAKE_LABEL, "why": why,
-                "hint": "按住说话照样能用；要免按键就 pip install openwakeword 并把模型放进 var/models/wake/"}
-
-    def _probe_asr(self) -> dict:
-        d = self.mod.config.models_dir / "asr"
-        tokens = d / "tokens.txt"
-        nnet = _newest(d, "*.onnx")
-        if importlib.util.find_spec("sherpa_onnx") and tokens.is_file() and nnet is not None:
-            return {"mode": "sherpa", "model_dir": str(d)}
-        cloud = (self.mod.cfg.get("asr") or {}).get("cloud") or {}
-        if cloud.get("base_url") and cloud.get("api_key"):
-            return {"mode": "cloud", "base_url": cloud.get("base_url"), "model": cloud.get("model")}
-        if not importlib.util.find_spec("sherpa_onnx"):
-            why = "没装 sherpa-onnx"
-            hint = ("装本地流式识别：pip install sherpa-onnx，然后把 tokens.txt 与 encoder/decoder/joiner "
-                    "（或单个 sense-voice 模型）放到 var/models/asr/。也可以填云端 ASR 的地址和 key")
-        elif not tokens.is_file() or nnet is None:
-            why = "var/models/asr/ 里没有模型（要 tokens.txt + *.onnx）"
-            hint = "把 sherpa-onnx 模型解压到 var/models/asr/，或填云端 ASR"
-        else:
-            why = "本地模型加载失败"
-            hint = "看日志里 sherpa 的报错，通常是模型类型对不上（流式/非流式）"
-        return {"mode": "none", "why": why, "hint": hint}
-
-    def _probe_tts(self) -> dict:
-        model = _newest(self.mod.config.models_dir / "tts", "*.onnx")
-        if _which("piper") and model:
-            return {"mode": "piper", "model": model.name,
-                    "rate": int((self.mod.cfg.get("tts") or {}).get("sample_rate") or 22050)}
-        if importlib.util.find_spec("edge_tts") and _which("mpv", "ffplay"):
-            return {"mode": "edge", "voice": (self.mod.cfg.get("tts") or {}).get("voice")}
-        why = "没装 piper 语音模型" if _which("piper") else "没装 piper"
-        return {"mode": "text", "why": why,
-                "hint": "装本地合成：下载 piper 与一个中文 .onnx 语音到 var/models/tts/（约 30 ms 起播）；"
-                        "或 pip install edge-tts 并装 mpv"}
-
-    # ---------------- 生命周期 ----------------
-    def start(self) -> None:
-        if self._q is None:
-            self._q = asyncio.Queue()
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._worker_loop())
-        cap = self.capabilities(force=True)
-        self.log.info("语音链路：唤醒=%s ASR=%s TTS=%s 麦克风=%s",
-                      cap["wake"]["mode"], cap["asr"]["mode"], cap["tts"]["mode"], cap["mic"]["mode"])
-
-    async def stop(self) -> None:
-        self.mod._stop_flag.set()
-        if self._q is not None:
-            while not self._q.empty():
-                try:
-                    _, fut = self._q.get_nowait()
-                except asyncio.QueueEmpty:
-                    break
-                if not fut.done():
-                    fut.set_result({"engine": "none", "first_ms": None, "skipped": True})
-        for p in list(self._procs):
-            try:
-                p.kill()
-            except Exception:
-                pass
-        self._procs.clear()
-        await self._stop_capture()
-        if self._worker:
-            self._worker.cancel()
-            await asyncio.gather(self._worker, return_exceptions=True)
-            self._worker = None
-        if self._stream is not None:
-            try:
-                self._stream = None
-            except Exception:
-                pass
-
-    # ---------------- TTS ----------------
-    def say_nowait(self, text: str) -> asyncio.Future:
-        """排队说话，立刻返回一个 future：播报**真正开始**时 resolve（拿真实起播耗时）。"""
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future = loop.create_future()
-        if self.mod._stop_flag.is_set():
-            fut.set_result({"engine": "none", "first_ms": None, "skipped": True})
-            return fut
-        if self._q is None:
-            self._q = asyncio.Queue()
-        if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._worker_loop())
-        self._q.put_nowait((text or "", fut))
-        return fut
-
-    async def say(self, text: str, wait: float = 2.5) -> dict:
-        if not (text or "").strip():
-            return {"engine": "none", "first_ms": 0}
-        fut = self.say_nowait(text)
-        try:
-            return await asyncio.wait_for(fut, timeout=wait)
-        except asyncio.TimeoutError:
-            return {"engine": "?", "first_ms": None, "slow": True}
-
-    async def _worker_loop(self) -> None:
-        assert self._q is not None
-        while True:
-            text, fut = await self._q.get()
-            if self.mod._stop_flag.is_set():
-                if not fut.done():
-                    fut.set_result({"engine": "none", "first_ms": None, "skipped": True})
-                continue
-            self._speaking = True
-
-            def on_start(engine: str, t0: float) -> None:
-                _resolve(fut, {"engine": engine, "first_ms": _ms(t0), "text": text})
-
-            t0 = _now()
-            try:
-                mode = self.capabilities()["tts"]["mode"]
-                if mode == "piper":
-                    device = await hardware.playback_device(self.mod.ctx)
-                    await self._play_piper(text, t0, on_start, device)
-                elif mode == "edge":
-                    await self._play_edge(text, t0, on_start)
-                else:
-                    # 没有本地/在线合成：交给 HAL（真机有蜂鸣/功放时能用），再不行就只回文字
-                    device = await hardware.playback_device(self.mod.ctx)
-                    if device is None:
-                        try:
-                            ok = bool(await self.mod.hal.speak(text))
-                        except Exception:
-                            ok = False
-                    else:
-                        ok = bool(await self.mod.hal.speak(text, playback_device=device))
-                    on_start("hal" if ok else "text", t0)
-            except asyncio.CancelledError:
-                _resolve(fut, {"engine": "none", "first_ms": None, "skipped": True})
-                raise
-            except Exception as exc:
-                self.log.warning("播报失败：%s", exc)
-                _resolve(fut, {"engine": "error", "first_ms": None, "text": text,
-                               "reason": str(exc), "code": getattr(exc, "code", "failed")})
-            finally:
-                self._speaking = False
-                if not fut.done():
-                    _resolve(fut, {"engine": "none", "first_ms": None})
-
-    async def _play_piper(self, text: str, t0: float, on_start, device: str | None) -> None:
-        cap = self.capabilities()["tts"]
-        model = _newest(self.mod.config.models_dir / "tts", "*.onnx")
-        piper = _which("piper")
-        player = _which("aplay")
-        rate = str(cap.get("rate") or 22050)
-        if player:
-            cmd = [player, "-q", "-r", rate, "-f", "S16_LE", "-t", "raw", "-"]
-        elif device is None and (player := _which("paplay")):
-            cmd = [player, "--raw", f"--rate={rate}", "--format=s16le", "--channels=1"]
-        else:
-            raise RuntimeError("没有能播放合成语音的播放器")
-        if not (model and piper):
-            raise RuntimeError("没找到 piper 或语音模型")
-        p1 = subprocess.Popen([piper, "--model", str(model), "--output-raw"],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL)
-        procs = [p1]
-        self._procs.append(p1)
-        try:
-            p2 = start_player(cmd, device, stdin=p1.stdout)
-            procs.append(p2)
-            self._procs.append(p2)
-            p1.stdout.close()
-            on_start("piper", t0)          # 管道一通就开始出声，这里算起播
-
-            def feed():
-                with p1.stdin:
-                    p1.stdin.write(text.encode("utf-8"))
-                return p2.wait(timeout=90)
-
-            if await asyncio.to_thread(feed):
-                raise RuntimeError("语音播放失败")
-            if await asyncio.to_thread(p1.wait, timeout=90):
-                raise RuntimeError("Piper 语音合成失败")
-        finally:
-            for p in procs:
-                try:
-                    p.kill()
-                    p.wait()
-                except Exception:
-                    pass
-                if p in self._procs:
-                    self._procs.remove(p)
-            p1.stdout.close()
-            p1.stdin.close()
-
-    async def _play_edge(self, text: str, t0: float, on_start) -> None:
-        import edge_tts  # 探测阶段已经确认装了就走到这里
-
-        voice = (self.mod.cfg.get("tts") or {}).get("voice") or "zh-CN-XiaoxiaoNeural"
-        with tempfile.TemporaryDirectory(prefix="zelux-tts-") as work:
-            tmp = Path(work) / "speech.mp3"
-            await edge_tts.Communicate(text, voice).save(str(tmp))
-            player = self._player_cmd(tmp)
-            if not player:
-                raise RuntimeError("没有能放 mp3 的播放器（mpv/ffplay）")
-            device = await hardware.playback_device(self.mod.ctx)
-            proc = start_player(player, device)
-            self._procs.append(proc)
-            try:
-                on_start("edge-tts", t0)
-                if await asyncio.to_thread(proc.wait, 90):
-                    raise RuntimeError("语音播放失败")
-            finally:
-                proc.kill()
-                await asyncio.to_thread(proc.wait)
-                if proc in self._procs:
-                    self._procs.remove(proc)
-
-    def _player_cmd(self, path: Path) -> list[str] | None:
-        if _which("mpv"):
-            return ["mpv", "--no-video", "--really-quiet", str(path)]
-        if _which("ffplay"):
-            return ["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", str(path)]
-        if _which("aplay") and path.suffix.lower() == ".wav":
-            return ["aplay", "-q", str(path)]
-        return None
-
-    @property
-    def speaking(self) -> bool:
-        return self._speaking or bool(self._q and not self._q.empty())
-
-    # ---------------- ASR ----------------
-    def _ensure_recognizer(self):
-        if self._rec_tried:
-            return self._recognizer
-        self._rec_tried = True
-        try:
-            import sherpa_onnx  # type: ignore
-        except Exception as exc:
-            self.log.info("没装 sherpa-onnx（%s），ASR 走云端", exc)
-            return None
-        d = self.mod.config.models_dir / "asr"
-        tokens = d / "tokens.txt"
-        try:
-            encoder = _newest(d, "encoder*.onnx")
-            decoder = _newest(d, "decoder*.onnx")
-            joiner = _newest(d, "joiner*.onnx")
-            if encoder and decoder and joiner:
-                self._recognizer = sherpa_onnx.OnlineRecognizer.from_transducer(
-                    tokens=str(tokens), encoder=str(encoder), decoder=str(decoder),
-                    joiner=str(joiner), num_threads=2, sample_rate=ASR_RATE,
-                    feature_dim=80, decoding_method="greedy_search",
-                )
-            else:
-                model = _newest(d, "*.onnx")
-                if model is None:
-                    return None
-                # 单文件模型一般是 sense-voice / paraformer，用离线识别器兜住
-                self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-                    model=str(model), tokens=str(tokens), use_itn=True, num_threads=2,
-                )
-                self._offline = True
-        except Exception as exc:
-            self.log.warning("sherpa 模型加载失败：%s", exc)
-            self._recognizer = None
-        return self._recognizer
-
-    async def listen(self, on: bool) -> dict:
-        cap = self.capabilities()
-        if not on:
-            self._finish_now = True
-            task = self._listen
-            if task and not task.done():
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=4.0)
-                except asyncio.TimeoutError:
-                    await self._stop_capture()
-            return {"listening": False, "asr": cap["asr"]["mode"]}
-        if self._listen and not self._listen.done():
-            return {"listening": True, "already": True, "asr": cap["asr"]["mode"]}
-        if cap["mic"]["mode"] == "none":
-            raise unsupported("没找到麦克风（缺 arecord）。装一下 alsa-utils，或者先用打字对话")
-        if cap["asr"]["mode"] == "none":
-            raise unsupported(f"{cap['asr'].get('why')}。{cap['asr'].get('hint') or ''}".strip())
-        self.mod._stop_flag.clear()
-        self._finish_now = False
-        self._listening = True
-        self._listen = asyncio.create_task(self._capture_loop())
-        return {"listening": True, "wake": cap["wake"]["mode"], "asr": cap["asr"]["mode"]}
-
-    @property
-    def listening(self) -> bool:
-        return self._listening
-
-    async def _stop_capture(self) -> None:
-        self._listening = False
-        self._finish_now = True
-        proc = self._rec_proc
-        if proc is not None:
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-            self._rec_proc = None
-        task = self._listen
-        if task and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-        self._listen = None
-
-    async def _capture_loop(self) -> None:
-        """arecord 出 16 kHz raw，20 ms 一帧算能量做 VAD；sherpa 流式边说边出字。
-
-        为什么要 VAD 而不是固定录 3 秒：固定时长要么把用户的话切掉，要么白等 2 秒，
-        两条都直接砸掉 2 秒指标。
-        """
-        cap = self.capabilities()
-        mode = cap["asr"]["mode"]
-        rec = self._ensure_recognizer() if mode == "sherpa" else None
-        if rec is not None and hasattr(rec, "create_stream"):
-            self._stream = rec.create_stream()
-        elif rec is not None:
-            self._stream = None
-
-        wake = None
-        if cap["wake"]["mode"] == "openwakeword":
-            wake = self._ensure_wake()
-        awake = wake is None            # PTT 模式：按下就算已经唤醒
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                "arecord", "-q", "-f", "S16_LE", "-r", str(ASR_RATE), "-c", "1", "-t", "raw", "-",
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-        except Exception as exc:
-            self._listening = False
-            self.mod.emit("ai.error", {"error": f"麦克风打不开：{exc}"})
-            return
-        self._rec_proc = proc
-        buf = bytearray()
-        voiced = False
-        silent = 0
-        voiced_frames = 0
-        t_voice_start = 0.0
-        self._last_partial = ""
-
-        try:
-            assert proc.stdout is not None
-            while not self.mod._stop_flag.is_set():
-                try:
-                    chunk = await asyncio.wait_for(proc.stdout.read(CHUNK), timeout=0.6)
-                except asyncio.TimeoutError:
-                    continue
-                if not chunk:
-                    break
-                if self._finish_now and not voiced:
-                    # 松手时一句话都还没说：立刻收工，别让前端的"松手"等满 4 秒
-                    break
-
-                if wake is not None and not awake:
-                    if wake.feed(chunk):
-                        awake = True
-                        self.mod.emit("ai.wake", {"label": WAKE_LABEL})
-                        self.mod.log_event("听到唤醒词", cat="ai")
-                    continue
-
-                loud = _rms(chunk) >= VAD_RMS
-                if loud:
-                    if not voiced:
-                        voiced = True
-                        t_voice_start = _now()
-                        voiced_frames = 0
-                        buf.clear()
-                        self._last_partial = ""
-                    silent = 0
-                    voiced_frames += 1
-                elif voiced:
-                    silent += 1
-
-                if voiced:
-                    buf += chunk
-                    if rec is not None:
-                        self._feed(rec, chunk)
-
-                end = voiced and (silent >= VAD_SILENCE_FRAMES or self._finish_now
-                                  or voiced_frames >= VAD_MAX_FRAMES)
-                if not end:
-                    continue
-
-                t_vad_end = _now()
-                text = self._take_text(rec)
-                if not text.strip() and mode == "cloud" and len(buf) > CHUNK * VAD_MIN_VOICE_FRAMES:
-                    try:
-                        text = await asyncio.to_thread(self._cloud_asr, bytes(buf))
-                    except ZeluxError as exc:
-                        self.mod.emit("ai.error", {"error": exc.message})
-                        text = ""
-                self.mod.emit("ai.asr_final", {"text": text})
-                buf.clear()
-                voiced = False
-                silent = 0
-                voiced_frames = 0
-                if wake is not None:
-                    awake = False           # 唤醒词一次只放一句话进去
-
-                if text.strip():
-                    asr_ms = int((t_vad_end - t_voice_start) * 1000)
-                    try:
-                        await self.mod.handle_text(text, source="voice",
-                                                   t0=t_vad_end, asr_ms=asr_ms)
-                    except ZeluxError as exc:
-                        self.mod.emit("ai.error", {"error": exc.message})
-                    except Exception:
-                        self.log.exception("处理识别结果出错")
-
-                if self._finish_now:        # 按住说话的"松手"只处理一句
-                    break
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            self.log.exception("采集循环出错")
-        finally:
-            self._listening = False
-            self._finish_now = False
-            self._rec_proc = None
-            try:
-                proc.kill()
-                await proc.wait()
-            except Exception:
-                pass
-
-    def _ensure_wake(self):
-        if self._wake is not None:
-            return self._wake
-        try:
-            from openwakeword.model import Model  # type: ignore
-            model = _newest(self.mod.config.models_dir / "wake", "*.onnx", "*.tflite")
-            if model is None:
-                return None
-            self._wake = _WakeWrap(Model(wakeword_models=[str(model)]))
-            return self._wake
-        except Exception as exc:
-            self.log.info("唤醒词不可用：%s", exc)
-            return None
-
-    def _feed(self, rec, chunk: bytes) -> None:
-        stream = self._stream
-        if stream is None:
-            return
-        try:
-            rec.accept_waveform(stream, _to_float(chunk))
-            if self._offline:
-                return                       # 离线模型只能在句末 decode 一次
-            while rec.is_ready(stream):
-                rec.decode_stream(stream)
-            text = rec.get_result(stream)
-            if text and text != self._last_partial:
-                self._last_partial = text
-                self.mod.emit("ai.asr_partial", {"text": text})
-        except Exception:
-            self._stream = None
-
-    def _take_text(self, rec) -> str:
-        if rec is None or self._stream is None:
-            return ""
-        try:
-            if self._offline and hasattr(rec, "decode_stream"):
-                rec.decode_stream(self._stream)
-            text = rec.get_result(self._stream) or ""
-            if hasattr(rec, "reset"):
-                try:
-                    rec.reset(self._stream)
-                except TypeError:
-                    rec.reset()
-            return str(text)
-        except Exception:
-            return ""
-
+class Pipeline(VoicePipeline):
     def _cloud_asr(self, pcm: bytes) -> str:
         cloud = (self.mod.cfg.get("asr") or {}).get("cloud") or {}
         base = str(cloud.get("base_url") or "").rstrip("/")
@@ -1423,24 +843,6 @@ class Pipeline:
         return str(data.get("text") or "")
 
 
-class _WakeWrap:
-    """openwakeword 的薄封装：只关心"这一帧有没有叫醒我"。"""
-
-    def __init__(self, model) -> None:
-        self.model = model
-        self.threshold = 0.5
-
-    def feed(self, chunk: bytes) -> bool:
-        try:
-            import numpy as np  # type: ignore
-
-            arr = np.frombuffer(chunk, dtype=np.int16)
-            scores = self.model.predict(arr)
-            return any(float(v) >= self.threshold for v in scores.values())
-        except Exception:
-            return False
-
-
 def _wav_bytes(pcm: bytes, rate: int) -> bytes:
     import struct
 
@@ -1458,18 +860,31 @@ def _close_coro(coro) -> None:
         pass
 
 
-def _resolve(fut: asyncio.Future, payload: dict) -> None:
-    if not fut.done():
-        fut.set_result(payload)
-
-
 # ================================================================ 模块
 class Module(BaseModule):
     name = "ai"
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
-        self.cfg = _deep_merge(_defaults(), self.load_store())
+        saved = self.load_store()
+        migrated = voice_settings.import_reference(self.config.state_dir, saved)
+        self.cfg = _deep_merge(_defaults(), {**saved, **migrated})
+        legacy_voice = (saved.get("tts") or {}).get("voice")
+        if ("voice_id" not in saved and "voice_id" not in migrated and
+                ((saved.get("tts") or {}).get("engine") == "edge" or legacy_voice != "zh-CN-XiaoxiaoNeural")):
+            for voice_id, provider_name in voice_settings.VOICES.items():
+                if provider_name == legacy_voice:
+                    self.cfg["voice_id"] = voice_id
+                    break
+        if migrated:
+            self.save_store(self.cfg)
+        self._history = {}
+        self._pending_actions = {}
+        self._local_models = []
+        self._cloud_verified = None
+        self._turn_tasks = {}
+        self._interrupted = set()
+        self._turn_lock = asyncio.Lock()
         self._stop_flag = asyncio.Event()
         self._latency: dict = {}
         self._last_reply = ""
@@ -1488,6 +903,7 @@ class Module(BaseModule):
 
     # ---------------- 生命周期 ----------------
     async def start(self) -> None:
+        self._stop_flag.clear()
         self._loop = asyncio.get_running_loop()   # 技能在线程里跑，必须记住主循环
         self.pipeline.start()
         stats = self.registry.load_all()
@@ -1497,11 +913,14 @@ class Module(BaseModule):
         self.log_event(f"技能库就绪：{stats['loaded']} 个"
                        + (f"，{len(stats['errors'])} 个没加载（看日志）" if stats["errors"] else ""),
                        cat="ai")
-        if not self.cfg.get("api_key"):
+        if self.cfg.get("model_mode") != "local" and not self.cfg.get("api_key"):
             self.log_event("还没填 AI 的 key：技能都能用，自由对话要先去设置页填 key", cat="ai")
         self.spawn(self._net_probe_loop())
 
     async def stop(self) -> None:
+        self._stop_flag.set()
+        self._pending_actions.clear()
+        await self._cancel_turns()
         await self.pipeline.stop()
         for fut in list(self._motion_futs):
             fut.cancel()
@@ -1510,6 +929,8 @@ class Module(BaseModule):
 
     async def _net_probe_loop(self) -> None:
         while not self._stop_flag.is_set():
+            if self.config.mode != "sim" or self.cfg["model_mode"] == "local":
+                self._local_models = await asyncio.to_thread(_probe_local_models)
             try:
                 self._net_ok = await asyncio.to_thread(_probe_net)
                 self._net_at = time.time()
@@ -1524,10 +945,22 @@ class Module(BaseModule):
     # ---------------- 状态 ----------------
     def state(self) -> dict:
         cap = self.pipeline.capabilities()
+        local = self.cfg.get("model_mode") == "local"
+        model = self.cfg.get("local_model") if local else self.cfg.get("model")
+        configured = bool(self.cfg.get("api_key") and self.cfg.get("base_url") and model)
+        if local:
+            model_status = "ready" if model in self._local_models else "unavailable"
+        elif not configured:
+            model_status = "unconfigured"
+        else:
+            model_status = {None: "configured", True: "ready", False: "unavailable"}[self._cloud_verified]
         return {"ai": {
-            "ready": bool(self.cfg.get("api_key") and self.cfg.get("base_url")),
+            "ready": model_status == "ready" or (model_status == "configured" and not local),
+            "model_status": model_status, "model_mode": self.cfg.get("model_mode"), "capture": self.pipeline.capture.status(cap),
+            "thinking": bool(self._turn_tasks or (self.pipeline.capture.session and not self.pipeline.listening and not self.pipeline.speaking)),
+            "local_models": self._local_models,
             "provider": self.cfg.get("provider"),
-            "model": self.cfg.get("model"),
+            "model": model,
             "listening": self.pipeline.listening,
             "latency_ms": self._latency.get("total"),
             "skills": self.registry.count(),
@@ -1545,6 +978,8 @@ class Module(BaseModule):
     # ---------------- 命令 ----------------
     async def cmd(self, op: str, args: dict) -> dict:
         args = args or {}
+        if op == "op":
+            op = args.get("op")
         if op == "config":
             return self._op_config(args)
         if op == "test":
@@ -1553,16 +988,32 @@ class Module(BaseModule):
             text = str(args.get("text") or "")
             if not text.strip():
                 raise ZeluxError("说点什么吧", "failed")
-            return await self.handle_text(text, source="typed")
-        if op == "listen":
-            return await self.pipeline.listen(bool(args.get("on", True)))
+            return await self.handle_text(text, source="typed", conversation=args.get("_client_session") or "local")
+        if op in ("listen", "cancel"):
+            on = args.get("on", True) if op == "listen" else False
+            cancel = args.get("cancel", False) if op == "listen" else True
+            if not isinstance(on, bool) or not isinstance(cancel, bool) or (on and cancel):
+                raise ZeluxError("录音开始、提交或取消标志无效", "invalid")
+            return self.pipeline.capture.command(on, args.get("_client_session") or "local",
+                                                 args.get("request_id"), cancel=cancel)
+        if op == "voice_preview":
+            voice = args.get("voice_id") or self.cfg["voice_id"]
+            if voice not in voice_settings.VOICES:
+                raise ZeluxError("未知音色", "invalid")
+            result = await self.pipeline.say("你好，我是小鸭。很高兴和你聊天。", wait=25, voice=voice,
+                                             owner=args.get("_client_session") or "local")
+            if result["engine"] in ("text", "none", "error"):
+                raise ZeluxError(result.get("reason") or "语音合成不可用", result.get("code", "unavailable"))
+            return result
         if op == "stop":
             return await self.stop_all()
+        if op == "voice_stop":
+            return await self.stop_voice(args.get("_client_session") or "local")
         if op == "say":
             text = str(args.get("text") or "")
             if not text.strip():
                 raise ZeluxError("要说什么？", "failed")
-            res = await self.pipeline.say(text)
+            res = await self.pipeline.say(text, owner=args.get("_client_session") or "local")
             if res.get("engine") == "error":
                 raise ZeluxError(res["reason"], res["code"])
             return {"ok": True, **res}
@@ -1587,6 +1038,18 @@ class Module(BaseModule):
         raise unsupported(f"ai 不支持 {op}")
 
     # ---------------- 配置 ----------------
+    def save_store(self, data: dict) -> None:
+        # The same atomic replacement protects both the active key and stored presets.
+        dest = self.store_path
+        fd, name = tempfile.mkstemp(dir=dest.parent, prefix=".ai-")
+        tmp = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            tmp.replace(dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def public_cfg(self) -> dict:
         key = str(self.cfg.get("api_key") or "")
         # 嵌套的凭据（云端 ASR 的 key、快递 100 的 key）同样不能明文回给前端
@@ -1606,6 +1069,8 @@ class Module(BaseModule):
             "skills": skills,
             "disabled_skills": sorted(self.registry.disabled),
             "caps": self.pipeline.capabilities(),
+            "local_models": list(self._local_models),
+            **voice_settings.public_options(self.cfg),
         }
         return out
 
@@ -1627,18 +1092,47 @@ class Module(BaseModule):
                 patch[k] = _restore_masked(args[k], self.cfg.get(k) or {})
         if not isinstance(patch.get("temperature", 0), (int, float)):
             patch.pop("temperature", None)
-        self.cfg = _deep_merge(self.cfg, patch)
-        self.save_store(self.cfg)
+        patch.update(voice_settings.voice_patch(self.cfg, args))
+        if "save_cloud_preset" in args:
+            name = args["save_cloud_preset"]
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+                raise ZeluxError("云端预设名称无效", "invalid")
+            name = name.strip()
+            merged = {**self.cfg, **patch}
+            patch["cloud_presets"] = {**self.cfg.get("cloud_presets", {}), name: {
+                "name": name, **{k: merged.get(k, "") for k in ("model", "base_url", "api_key")}}}
+            patch["cloud_preset"] = name
+        elif "cloud_preset" not in patch and any(k in patch and patch[k] != self.cfg.get(k)
+                                                   for k in ("model", "base_url", "api_key")):
+            patch["cloud_preset"] = ""
+        if not patch:
+            return self.public_cfg()
+        updated = _deep_merge(self.cfg, patch)
+        self.save_store(updated)
+        if any(updated.get(k) != self.cfg.get(k) for k in ("base_url", "model", "api_key")):
+            self._cloud_verified = None
+        if updated.get("wake_keyword") != self.cfg.get("wake_keyword"):
+            self.pipeline.runtime.keyword_changed()
+        self.cfg = updated
+        if self._loop and self._loop.is_running():
+            self.pipeline.capture.configure()
         self.pipeline.capabilities(force=True)      # 换了 ASR/TTS 配置要重新探测
         self.log_event("AI 配置已保存", cat="ai")
         return self.public_cfg()
 
     async def _op_test(self) -> dict:
         t0 = _now()
-        res = await self.llm.complete(
-            [{"role": "user", "content": "用一句话打个招呼，20 字以内。"}], timeout=12.0)
+        try:
+            res = await self.llm.complete(
+                [{"role": "user", "content": "用一句话打个招呼，20 字以内。"}], timeout=12.0)
+        except ZeluxError:
+            if self.cfg["model_mode"] == "cloud":
+                self._cloud_verified = False
+            raise
+        if self.cfg["model_mode"] == "cloud":
+            self._cloud_verified = True
         return {"ok": True, "ms": res["ms"], "reply": res["text"].strip(),
-                "model": self.cfg.get("model"), "budget_ms": BUDGET_MS,
+                "model": self.state()["ai"]["model"], "budget_ms": BUDGET_MS,
                 "note": "这一轮没算 ASR 与 TTS，只测模型往返"}
 
     # ---------------- 技能管理 ----------------
@@ -1937,24 +1431,119 @@ class Module(BaseModule):
     async def stop_all(self) -> dict:
         """急停链路里 AI 这一侧：闭嘴 + 停动作。舵机卸力仍走 hub.relax。"""
         self._stop_flag.set()
-        await self.pipeline.stop()
+        self._pending_actions.clear()
+        await self._cancel_turns()
+        if self.pipeline.capture.audio:
+            self.pipeline.capture.audio.cancel("music")
+        await self.pipeline.stop(close_runtime=False)
         await self.do_stop_motion()
         self.pipeline.start()               # 采集/播报队列重新可用
         self._stop_flag.clear()             # 不然下一句话会被 worker 当成"正在停"丢掉
         self.log_event("AI 已停止播报与动作", cat="ai")
         return {"ok": True, "speaking": False}
 
+    async def stop_voice(self, owner):
+        capture = self.pipeline.capture
+        owns_capture = bool(capture.session and capture.owner in (owner, "@wake"))
+        allowed = {owner}
+        if capture.owner == "@wake":
+            allowed.add(capture.session)
+        claims = self.pipeline.speech_owners | set(self._turn_tasks.values())
+        active = bool(owns_capture or allowed & claims)
+        if not active and (capture.session or claims):
+            raise ZeluxError("另一页面正在使用语音会话", "busy")
+        tasks = set()
+        if owns_capture:
+            tasks.add(capture._cancel())
+        for client in allowed:
+            tasks.update(self.interrupt_replies(client))
+            self._pending_actions.pop(client, None)
+        tasks.add(self.pipeline.interrupt_speech(allowed))
+        if tasks - {None}:
+            await asyncio.gather(*(tasks - {None}), return_exceptions=True)
+        return {"ok": True, "stopped": active}
+
     # ---------------- 一轮对话 ----------------
     async def handle_text(self, text: str, source: str = "typed",
-                          t0: float | None = None, asr_ms: int = 0) -> dict:
+                          t0: float | None = None, asr_ms: int = 0, conversation: str = "local") -> dict:
+        if self._stop_flag.is_set():
+            raise ZeluxError("语音服务正在停止，请稍后重试", "busy")
+        task = asyncio.current_task()
+        self._turn_tasks[task] = conversation
+        token = self.pipeline.owner.set(conversation)
+        try:
+            async with self._turn_lock:
+                history = self._history.setdefault(conversation, [])
+                reply = await self._handle_text(text, source, t0, asr_ms, history)
+                history.extend([{"role": "user", "content": text[:500]},
+                                {"role": "assistant", "content": reply["speech"][:500]}])
+                del history[:-12]
+                if len(self._history) > 32:
+                    self._history.pop(next(iter(self._history)))
+                return reply
+        except asyncio.CancelledError:
+            if source == "typed" and task in self._interrupted:
+                raise ZeluxError("对话已打断", "cancelled") from None
+            raise
+        finally:
+            self.pipeline.owner.reset(token)
+            self._interrupted.discard(task)
+            self._turn_tasks.pop(task, None)
+
+    def forget_conversation(self, owner):
+        self._history.pop(owner, None)
+        self._pending_actions.pop(owner, None)
+
+    def interrupt_replies(self, owner=None):
+        tasks = [task for task, session in self._turn_tasks.items()
+                 if (not owner or owner == session) and task is not asyncio.current_task()]
+        for task in tasks:
+            self._interrupted.add(task)
+            task.cancel()
+        return tasks
+
+    async def _cancel_turns(self, owner=None):
+        tasks = self.interrupt_replies(owner)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def disconnect_session(self, owner):
+        await self.pipeline.capture.disconnect(owner)
+        await self._cancel_turns(owner)
+        self.forget_conversation(owner)
+
+    async def _handle_text(self, text, source, t0, asr_ms, history):
         """一条文本走完全程：技能优先 → LLM。返回这一轮的结论与耗时。"""
         t0 = t0 or _now()
         text = (text or "").strip()
         if not text:
             raise ZeluxError("没听清，再说一遍？", "failed")
-        self._stop_flag.clear()
         self._turn += 1
         turn = self._turn
+        owner = self._turn_tasks[asyncio.current_task()]
+        pending = self._pending_actions.pop(owner, None)
+        intent = re.sub(r"[\s。！？!?，,.]", "", text)
+        if intent in ("确认执行", "确认", "执行吧", "取消", "不要", "算了"):
+            if not pending or pending[0] < _now():
+                speech = "当前没有待确认的动作。"
+            elif intent in ("取消", "不要", "算了"):
+                speech = "好的，动作已取消。"
+            else:
+                _, route, phrase = pending
+                if self.registry.get(route.skill.id) is not route.skill or not route.skill.enabled:
+                    speech = "动作技能已变更，请重新选择动作。"
+                elif reason := await self._motion_blocker():
+                    speech = reason
+                else:
+                    return await self._turn_skill(route, phrase, t0, asr_ms, turn, source, confirmed=True)
+            await self.pipeline.say(speech)
+            self.emit("ai.reply", {"text": speech, "source": "confirmation"})
+            return {"ok": True, "speech": speech, "source": "confirmation"}
+        if intent in ("结束对话", "退出对话", "再见"):
+            speech = "好的，下次再聊。"
+            await self.pipeline.say(speech)
+            self.emit("ai.reply", {"text": speech, "source": "dialog"})
+            return {"ok": True, "speech": speech, "source": "dialog"}
 
         try:
             route = self.registry.match(text)
@@ -1964,10 +1553,10 @@ class Module(BaseModule):
 
         if route is not None:
             return await self._turn_skill(route, text, t0, asr_ms, turn, source)
-        return await self._turn_llm(text, t0, asr_ms, turn, source)
+        return await self._turn_llm(text, t0, asr_ms, turn, source, history)
 
     async def _turn_skill(self, route: Route, text: str, t0: float,
-                          asr_ms: int, turn: int, source: str) -> dict:
+                          asr_ms: int, turn: int, source: str, confirmed: bool = False) -> dict:
         skill = route.skill
         blocked = self._needs_reason(skill)
         t_skill = _now()
@@ -1976,7 +1565,7 @@ class Module(BaseModule):
         elif route.missing:
             result = {"speech": route.question, "data": None, "skill": skill.id, "ask": True}
         else:
-            result = await self._run_skill(skill, text, route.args)
+            result = await self._run_skill(skill, text, route.args, confirmed)
         skill_ms = _ms(t_skill)
 
         speech = str(result.get("speech") or "").strip() or "嗯，我没得出答案。"
@@ -1995,9 +1584,35 @@ class Module(BaseModule):
                 "latency": bd, "engine": started.get("engine"),
                 **({"reason": started["reason"]} if "reason" in started else {})}
 
-    async def _run_skill(self, skill: Skill, text: str, args: dict) -> dict:
+    async def _motion_blocker(self):
+        if self._estop_tripped():
+            return "机器人处于急停状态，动作已取消。"
+        if self.config.mode == "sim":
+            return ""
+        try:
+            health = await RobotdMotion(self.config.robotd_socket).read_health()
+            power = self.hal.snapshot_power().get("pct")
+            execution = health.get("execution") or {}
+            if not (health.get("healthy") is True and (health.get("imu") or {}).get("ready") is True
+                    and isinstance(power, (float, int)) and power >= 20):
+                return "机器人或 IMU 未就绪，或电量不足，动作已取消。"
+            if execution.get("policy_enabled") is not True or (execution.get("driver") or {}).get("armed") is not True:
+                return "请先人工使能机器人，动作已取消。"
+        except (OSError, ValueError, RuntimeError, AttributeError):
+            return "无法确认机器人安全状态，动作已取消。"
+        return ""
+
+    async def _run_skill(self, skill: Skill, text: str, args: dict, confirmed=False) -> dict:
         """单独 try：一个技能炸了不影响别的技能，也不影响这一轮回话。"""
         t0 = _now()
+        if "motion" in skill.permissions and not confirmed:
+            if skill.id == "robot_action" and text.strip(" 。！？!?") in ("停下", "别动", "停住", "不许动"):
+                await self.do_stop_motion()
+                return {"speech": "停了。", "data": {"action": "stop"}}
+            owner = self._turn_tasks[asyncio.current_task()]
+            self._pending_actions[owner] = (t0 + 30, Route(skill, dict(args), text), text)
+            return {"speech": f"准备执行「{text[:40]}」，请说确认执行。",
+                    "data": {"confirmation_required": True}}
         try:
             out = await asyncio.wait_for(
                 asyncio.to_thread(self._call_handler, skill, text, args), timeout=SKILL_TIMEOUT)
@@ -2033,17 +1648,17 @@ class Module(BaseModule):
         cap = self.pipeline.capabilities()
         for need in skill.needs:
             if need == "audio" and cap["tts"]["mode"] == "text" and cap["player"]["mode"] == "none":
-                return "这台机器现在出不了声（没装 TTS，也没有 mpv/ffplay）"
+                return "主控扬声器暂不可用，请检查音频配置。"
             if need == "mic" and cap["mic"]["mode"] == "none":
-                return "没找到麦克风，先装 alsa-utils"
+                return "主控麦克风暂不可用，请检查录音配置。"
             if need == "network" and self._net_ok is False and time.time() - self._net_at < 120:
                 return "现在没网，这个要联网才能查"
         return ""
 
     async def _turn_llm(self, text: str, t0: float, asr_ms: int,
-                        turn: int, source: str) -> dict:
+                        turn: int, source: str, history) -> dict:
         system = self._system_prompt()
-        messages = [{"role": "system", "content": system},
+        messages = [{"role": "system", "content": system}, *history,
                     {"role": "user", "content": text}]
         buf = ""
         head_decided = False
@@ -2077,7 +1692,11 @@ class Module(BaseModule):
 
         try:
             out = await self.llm.stream(messages, on_delta=on_delta)
+            if self.cfg["model_mode"] == "cloud":
+                self._cloud_verified = True
         except ZeluxError as exc:
+            if self.cfg["model_mode"] == "cloud":
+                self._cloud_verified = False
             # 没 key / 没网：也读出来，别让用户对着鸭子等一个不存在的回答
             try:
                 await self.pipeline.say(exc.message)
@@ -2137,11 +1756,11 @@ class Module(BaseModule):
                           detail=f"大模型首字 {out['first_ms']} ms")
         self.emit("ai.reply", {"text": spoken_text, "source": "llm"})
         return {"ok": True, "speech": spoken_text, "source": "llm", "latency": bd,
-                "model": self.cfg.get("model")}
+                "model": self.state()["ai"]["model"]}
 
     def _system_prompt(self) -> str:
         """技能清单只给 id + 名字 + 一句话 + 参数名：prompt 越短首字越快。"""
-        base = str(self.cfg.get("system_prompt") or DEFAULT_SYSTEM)
+        base = str(self.cfg.get("system_prompt") or DEFAULT_SYSTEM) + voice_settings.STYLES[self.cfg["voice_style"]]
         lines = [base]
         skills = self.registry.enabled
         if not skills:
@@ -2183,7 +1802,8 @@ class Module(BaseModule):
             raise denied("图片太大了（>8 MB），先压一下")
         question = (question or "这张图里有什么？").strip()
         b64 = base64.b64encode(path.read_bytes()).decode("ascii")
-        model = str(self.cfg.get("vision_model") or self.cfg.get("model"))
+        model = str(self.cfg.get("vision_model") or (self.cfg["local_model"] if
+                    self.cfg["model_mode"] == "local" else self.cfg.get("model")))
         messages = [{"role": "system", "content": "你是机器鸭的眼睛，用中文简短回答，先给结论。"},
                     {"role": "user", "content": [
                         {"type": "text", "text": question},
@@ -2210,6 +1830,8 @@ def _defaults() -> dict:
         "api_key": "",
         "temperature": 0.6,
         "max_tokens": 320,
+        "model_mode": "cloud", "local_model": "local", "voice_id": "local-huayan",
+        "voice_style": "normal", "wake_enabled": False, "wake_keyword": "小鸭小鸭",
         "vision_model": "",
         "system_prompt": DEFAULT_SYSTEM,
         "asr": {"engine": "auto", "cloud": {"base_url": "", "api_key": "", "model": ""}},
@@ -2217,6 +1839,15 @@ def _defaults() -> dict:
         "skills": {},
         "disabled_skills": [],
     }
+
+
+def _probe_local_models():
+    try:
+        with urllib.request.urlopen(voice_settings.LOCAL_URL + "/models", timeout=2) as response:
+            models = json.loads(response.read(65536)).get("data", [])
+        return [item["id"] for item in models if isinstance(item, dict) and isinstance(item.get("id"), str)]
+    except (OSError, ValueError, AttributeError):
+        return []
 
 
 def _probe_net() -> bool:

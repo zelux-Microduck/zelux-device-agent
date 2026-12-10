@@ -35,6 +35,19 @@ async def playback_device(ctx) -> str | None:
         return await hardware._speaker("playback_device", {})
 
 
+async def audio_route(ctx, direction):
+    hardware = ctx.hub.modules.get("hardware")
+    if hardware is None:
+        raise ZeluxError("硬件模块尚未就绪", "not_ready")
+    async with hardware_lock(ctx):
+        if direction == "playback":
+            device = await hardware._speaker("playback_device", {})
+            return {"device": device, "rate": 48000, "channels": 2} if device else None
+        if direction == "capture":
+            return await hardware._capture("open")
+    raise ValueError(f"unknown audio direction {direction!r}")
+
+
 def load_catalog(config):
     installed = Path("/usr/local/lib/zelux/hardware_catalog.py")
     development = Path(__file__).resolve().parents[4] / "zelux-device-image/overlay/usr/local/lib/zelux/hardware_catalog.py"
@@ -109,6 +122,7 @@ class Module(BaseModule):
         self.boards = Path(getattr(self.config, "board_profiles", "/usr/share/zelux/boards" if Path("/usr/share/zelux/boards").exists() else source / "boards"))
         self.hats = Path(getattr(self.config, "hat_profiles", "/usr/share/zelux/hats" if Path("/usr/share/zelux/hats").exists() else source / "hats"))
         self.tokens = {}
+        self.input_path = self.config.state_dir / "audio-input.json"
         self.speaker_notification_error = None
         self.cached = {"board": {"state": "identity_unavailable", "name": "正在检测主控", "id": None,
                                  "status": "unknown", "compatible": [], "fingerprint": ""}}
@@ -322,12 +336,31 @@ class Module(BaseModule):
                   "pwm_apply": {"topology", "device_id", "token", "confirm"},
                   "pwm_rollback": {"topology", "device_id", "confirm"},
                   "speaker_status": set(), "speaker_volume": {"volume"},
-                  "speaker_mute": {"muted"}, "speaker_test": set(), "speaker_retry": set()}
+                  "speaker_mute": {"muted"}, "speaker_test": set(), "speaker_retry": set(),
+                  "microphone_status": set(), "microphone_select": {"source"}}
         if op not in fields or set(args) - (fields[op] | {"op"}):
             raise ZeluxError("无效硬件请求；不接受客户端主控型号、路径或资源覆盖", "denied")
         if "token" in args and (not isinstance(args["token"], str) or len(args["token"]) > 128):
             raise ZeluxError("无效确认令牌", "denied")
+        if op == "speaker_test":
+            async with hardware_lock(self.ctx):
+                state, wav = await self._speaker("test_signal", {})
+            owner = getattr(self.ctx.hub, "audio", None)
+            if owner is None:
+                raise ZeluxError("主控音频服务未就绪", "not_ready")
+            await owner.play_wav(wav, kind="test")
+            return {"ok": True, "speaker": {**state, "test_played": True}}
+        if op == "microphone_select":
+            owner = getattr(self.ctx.hub, "audio", None)
+            if owner is None:
+                raise ZeluxError("主控音频服务未就绪", "not_ready")
+            # Capture opening takes the audio gate before resolving hardware.
+            async with owner.reconfigure_capture(force=True):
+                async with hardware_lock(self.ctx):
+                    return {"ok": True, "microphone": await self._capture("select", args.get("source"))}
         async with hardware_lock(self.ctx):
+            if op == "microphone_status":
+                return {"ok": True, "microphone": await self._capture("status")}
             if op.startswith("speaker_"):
                 return {"ok": True, "speaker": await self._speaker(op, args)}
             if op == "catalog":
@@ -415,6 +448,47 @@ class Module(BaseModule):
         state = hat_speaker.deployment_status(self.root, route, self.speaker_notification_error)
         return route["driver_id"], state
 
+    async def _capture(self, action, target=None):
+        driver_id, deployment = self._speaker_selection()
+        if not driver_id:
+            if action == "open":
+                return None
+            if action == "select":
+                raise ZeluxError("当前音频设备不支持切换输入", "unsupported")
+            return {"sources": [], "source": None, "available": False}
+        if deployment:
+            if action == "status":
+                return {"sources": [], "source": None, "available": False, **deployment}
+            raise ZeluxError(deployment["reason"], "not_ready")
+        codec = await self.hal.get_speaker(driver_id)
+        inputs = getattr(codec, "inputs", None)
+        if inputs is None:
+            raise ZeluxError("已应用的声卡驱动未提供录音路由", "unsupported")
+        try:
+            saved = json.loads(self.input_path.read_text("utf-8"))
+        except FileNotFoundError:
+            saved = {}
+        except (ValueError, OSError) as exc:
+            raise ZeluxError("无法读取录音输入配置", "unavailable") from exc
+        if not isinstance(saved, dict):
+            raise ZeluxError("录音输入配置无效", "unavailable")
+        source = saved.get("source") if saved.get("driver") == driver_id else inputs.default
+        try:
+            if action == "open":
+                return await inputs.apply(source)
+            if action == "select":
+                await inputs.apply(target)
+                try:
+                    atomic_json(self.input_path, {"driver": driver_id, "source": target})
+                except (Exception, asyncio.CancelledError):
+                    await inputs.apply(source)
+                    raise
+                source = target
+            return {"available": True, "sources": inputs.options(), "source": source,
+                    "format": inputs.describe(source)}
+        except Exception as exc:
+            raise ZeluxError(str(exc), getattr(exc, "code", "unavailable")) from exc
+
     async def _speaker(self, op, args):
         try:
             driver_id, state = self._speaker_selection()
@@ -438,8 +512,11 @@ class Module(BaseModule):
                 return await speaker.set_volume(args.get("volume"))
             if op == "speaker_mute":
                 return await speaker.set_muted(args.get("muted"))
-            if op == "speaker_test":
-                return await speaker.play_test()
+            if op == "test_signal":
+                prepare = getattr(speaker, "test_signal", None)
+                if prepare is None:
+                    raise ZeluxError("请更新声卡驱动以使用统一试音", "unavailable")
+                return await prepare()
             status = await speaker.status()
             if op == "speaker_status":
                 return status
