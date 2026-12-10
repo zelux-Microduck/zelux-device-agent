@@ -58,7 +58,8 @@ POSES: dict[str, dict[int, float]] = {
               30: 0.3491, 31: 0.3491, 32: 0, 33: 0, 34: 0,
               10: 0, 11: 0.0873, 12: 0.4579, 13: 0.0049, 14: -0.453},
     "sit": {20: 0, 21: 0, 22: -0.5236, 23: 1.0472, 24: 0,
-            30: 0.5, 31: 1.6, 32: 0, 33: 0, 34: 0,
+            # The simulation keyframe uses 1.6 rad; the head pitch hinge ends at 90 degrees.
+            30: 0.5, 31: math.pi / 2, 32: 0, 33: 0, 34: 0,
             10: 0, 11: 0, 12: 0.5236, 13: -1.0472, 14: 0},
     "fold": {20: 0, 21: 0, 22: 1.57, 23: 1.57, 24: 0,
              30: 1, 31: 1, 32: 0, 33: 0, 34: 0,
@@ -761,6 +762,9 @@ class Module(BaseModule):
             move.interrupt()
             await asyncio.gather(worker, return_exceptions=True)
             raise
+        except ZeluxError as exc:
+            self.log.warning("servo.pose %s: %s", name, exc)
+            raise
         finally:
             self._pose_move = None
 
@@ -775,6 +779,9 @@ class Module(BaseModule):
                            snapshot.get("leg_ids_mirrored") is True)
         goals = dict(zip(JOINT_IDS, ticks))
         positions = await move.run(goals)
+        widest = max(goals, key=lambda sid: abs(positions[str(sid)] - goals[sid]))
+        self.log.info("servo.pose %s confirmed; max error %d ticks at ID %d",
+                      name, abs(positions[str(widest)] - goals[widest]), widest)
         self.log_event(f"已确认 15 颗舵机到达「{name}」姿势")
         return {"ok": True, "confirmed": True, "pose": name, "positions": positions,
                 "goals": {str(k): v for k, v in goals.items()},

@@ -175,7 +175,7 @@ def test_poses():
     assert len(stand) == 15
     assert stand[1] == 1991 and stand[2] == 1749 and stand[4] == 2343
     sit = pose_ticks("sit", {sid: -1 for sid in JOINT_IDS})
-    assert sit[3] == 2731 and sit[7] == 2389 and sit[11] == 1005
+    assert sit[3] == 2731 and sit[7] == 2389 and sit[11] == 1024
     fold = pose_ticks("fold", {sid: -1 for sid in JOINT_IDS})
     assert fold[2] == 3071 and fold[7] == 1025 and fold[10] == 1396
     for name in POSES:

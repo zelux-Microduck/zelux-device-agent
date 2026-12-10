@@ -8,6 +8,9 @@ from .errors import denied, hardware
 GROUPS = ((10, 20), (11, 21), (12, 22), (13, 23), (14, 24), (30, 31), (32, 33), (34,))
 STEP = 32                 # 2.8 degrees on a 4096-tick joint
 TOLERANCE = 16            # 1.4 degrees for a measured maintenance pose
+SETTLED_TICKS = 22        # within 2 degrees on a 4096-tick joint
+SETTLE_SECONDS = 0.25
+SETTLE_LOAD_PCT = 10      # only allow the extra six ticks on a lightly loaded joint
 STILL_TICKS = 8
 STILL_INTERVAL = 0.08
 INTERVAL = 0.04           # minimum seconds between position samples during motion
@@ -24,6 +27,7 @@ class PoseMove:
         self.started = False
         self.deadline = time.monotonic() + TIMEOUT
         self.sample_started = 0.0
+        self.settling = {}
 
     def interrupt(self, *, handoff=False):
         # When stop, release or relax takes over, it owns the final torque state.
@@ -64,6 +68,21 @@ class PoseMove:
             except asyncio.TimeoutError:
                 pass
         self.check()
+
+    def at_final_goal(self, sid, row, target, now):
+        """Called only after the exact final goal was issued for this joint."""
+        pos = row["pos"]
+        error = abs(target - pos)
+        speed, load = row.get("speed"), row.get("load")
+        if not (error <= SETTLED_TICKS and type(speed) is int and speed == 0
+                and type(load) in (float, int) and abs(load) <= SETTLE_LOAD_PCT):
+            self.settling.pop(sid, None)
+            return error <= TOLERANCE
+        since, anchor, previous = self.settling.get(sid, (now, pos, now))
+        if abs(pos - anchor) > 2 or now - previous > SETTLE_SECONDS / 2:
+            since, anchor = now, pos
+        self.settling[sid] = (since, anchor, now)
+        return error <= TOLERANCE or now - since >= SETTLE_SECONDS
 
     async def run(self, goals):
         limits = {}
@@ -115,7 +134,7 @@ class PoseMove:
             for sid in settled:
                 actual = items[sid]["pos"]
                 error = abs(goals[sid] - actual)
-                if error <= TOLERANCE:
+                if self.at_final_goal(sid, items[sid], goals[sid], now):
                     drift_since.pop(sid, None)
                 elif error > STEP or now - drift_since.setdefault(sid, now) >= STALL_SECONDS:
                     raise hardware(f"{sid} 号舵机已偏离到位位置（实测 {actual}，姿势目标 {goals[sid]}）")
@@ -125,14 +144,16 @@ class PoseMove:
             for sid in group:
                 actual, target = items[sid]["pos"], goals[sid]
                 error = abs(target - actual)
-                if sid in issued and last[sid] == target and error <= TOLERANCE:
+                if sid in issued and last[sid] == target and self.at_final_goal(sid, items[sid], target, now):
                     best_error[sid], last_progress[sid] = error, now
                     continue
                 reached = False
                 if error <= best_error[sid] - 2:
                     best_error[sid], last_progress[sid] = error, now
                 if now - last_progress[sid] >= STALL_SECONDS:
-                    raise hardware(f"{sid} 号舵机未跟上目标（实测 {actual}，指令 {last[sid]}，姿势目标 {target}）")
+                    row = items[sid]
+                    raise hardware(f"{sid} 号舵机未跟上目标（实测 {actual}，指令 {last[sid]}，姿势目标 {target}，"
+                                   f"速度读数 {row.get('speed')}，负载 {row.get('load')}%）")
                 # Advance monotonically within one step of BOTH the last command and
                 # the measured joint. A blocked joint cannot accumulate a larger goal.
                 if target >= last[sid]:

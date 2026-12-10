@@ -10,7 +10,7 @@ from zeluxd.errors import ZeluxError
 from zeluxd.hal.base import JOINT_IDS
 from zeluxd.hub import Hub
 from zeluxd.modules.servos import Module, pose_ticks
-from zeluxd.servo_pose import STEP, TOLERANCE
+from zeluxd.servo_pose import PoseMove, SETTLED_TICKS, STEP, TOLERANCE
 
 
 class FeedbackBus:
@@ -36,7 +36,8 @@ class FeedbackBus:
                 self.pos[sid] += travel if delta > 0 else -travel
         self.trace.append(("sample", dict(self.pos)))
         return {"source": "robotd", "leg_ids_mirrored": True, "items": [
-            {"id": sid, "pos": self.pos[sid], "torque": self.torque[sid], "model_direction": -1}
+            {"id": sid, "pos": self.pos[sid], "torque": self.torque[sid], "model_direction": -1,
+             "speed": 0, "load": 3.0}
             for sid in JOINT_IDS if sid != self.missing]}
 
     async def servo_pose_limits(self, sid):
@@ -108,7 +109,7 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([self.bus.goal[sid] for sid in (10, 20)], [2048, 2048])
 
     async def test_persistent_error_outside_final_window_is_not_confirmed(self):
-        self.bus.deadband[10] = TOLERANCE + 1
+        self.bus.deadband[10] = SETTLED_TICKS + 1
         with patch("zeluxd.servo_pose.STALL_SECONDS", 0.035):
             with self.assertRaisesRegex(ZeluxError, "10 号.*指令 2048.*已全部卸力"):
                 await self.pose()
@@ -127,7 +128,7 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
                     snap = await read()
                     if self.bus.torque[34] and samples < duration:
                         samples += 1
-                        next(row for row in snap["items"] if row["id"] == 10)["pos"] += TOLERANCE + 1
+                        next(row for row in snap["items"] if row["id"] == 10)["pos"] += SETTLED_TICKS + 1
                     return snap
 
                 with patch.object(self.bus, "read_all", drift), patch("zeluxd.servo_pose.STALL_SECONDS", 0.035):
@@ -146,6 +147,40 @@ class PoseTests(unittest.IsolatedAsyncioTestCase):
                 await self.pose()
         self.assertEqual(len([1 for op, _ in self.bus.trace if op == "on"]), 1)
         self.assertFalse(any(self.bus.torque.values()))
+
+    async def test_sit_and_fold_finish_from_reported_hip_yaw_position(self):
+        for name in ("sit", "fold"):
+            with self.subTest(name=name):
+                self.bus.pos = dict.fromkeys(JOINT_IDS, 2048)
+                self.bus.torque = dict.fromkeys(JOINT_IDS, False)
+                self.bus.pos[10] = 2028
+                self.bus.deadband[10] = 20
+                result = await self.pose(name)
+                self.assertTrue(result["confirmed"])
+                self.assertEqual(result["positions"]["10"], 2028)
+                self.assertEqual(result["goals"]["10"], 2048)
+                for sid in JOINT_IDS:
+                    self.assertEqual(self.bus.goal[sid], result["goals"][str(sid)])
+                if name == "sit":
+                    self.assertEqual(abs(self.bus.goal[31] - 2048), 1024)
+
+    def test_near_goal_requires_continuous_light_stationary_feedback(self):
+        move = PoseMove(self.bus)
+        row = {"pos": 2028, "speed": 0, "load": -2.0}
+        def arrived(t, **changes):
+            return move.at_final_goal(10, {**row, **changes}, 2048, t)
+        for t in (0, .1, .2):
+            self.assertFalse(arrived(t))
+        self.assertTrue(arrived(.3))
+        for key, value in (("speed", 1), ("load", -11), ("load", None), ("load", float("nan")),
+                           ("speed", None), ("pos", 2025)):
+            self.assertFalse(arrived(.31, **{key: value}))
+            self.assertFalse(arrived(.32))
+        self.assertFalse(arrived(.50))  # feedback gap resets the window
+        self.assertFalse(arrived(.60, pos=2031))  # motion inside the window restarts it too
+        self.assertFalse(arrived(.70, pos=2031))
+        self.assertFalse(arrived(.80, pos=2031))
+        self.assertTrue(arrived(.90, pos=2031))
 
     async def test_invalid_late_joint_refuses_before_any_torque(self):
         self.bus.limits[34] = (100, 2000)
