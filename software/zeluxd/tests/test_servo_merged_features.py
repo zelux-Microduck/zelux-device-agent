@@ -345,6 +345,78 @@ class MergedServoTests(unittest.IsolatedAsyncioTestCase):
             driver.restore_center_backup.assert_not_awaited()
             self.assertTrue(module.center_backup_path.exists())
 
+    async def test_leg_bank_switch_preserves_center_and_undo_by_physical_id(self):
+        for start_mirrored in (False, True):
+            with self.subTest(start_mirrored=start_mirrored), tempfile.TemporaryDirectory() as directory:
+                driver = self.make()
+                default = driver._maintenance
+                pairs = {**dict(zip(range(10, 15), range(20, 25))),
+                         **dict(zip(range(20, 25), range(10, 15)))}
+                mirrored = {**default, "joints": [
+                    {**joint, "id": pairs.get(joint["id"], joint["id"])} for joint in default["joints"]]}
+                before, after = (mirrored, default) if start_mirrored else (default, mirrored)
+                driver._maintenance = before
+                offsets = {10: 41, 20: -52, 30: 7}
+                original = offsets.copy()
+                positions = {10: 2008, 20: 2070, 30: 2055}
+                writes = []
+
+                def command(op, **args):
+                    sid = args["servo_id"]
+                    if op == "center_preview":
+                        payload = self.preview_row(sid, positions[sid], offsets[sid])
+                    else:
+                        self.assertEqual(op, "set_offset")
+                        self.assertEqual(args["expected_offset"], offsets[sid])
+                        payload = {"offset_before": offsets[sid], "offset_after": args["offset"]}
+                        offsets[sid] = args["offset"]
+                        writes.append(sid)
+                    return {"data": json.dumps(payload).encode()}
+
+                driver._servo_command_sync = command
+                driver.servo_read = AsyncMock(side_effect=lambda sid: {"torque": False, "offset": offsets[sid]})
+                module = self.center_module(driver, directory)
+
+                async def center(ids):
+                    plan = await module.cmd("center_plan", {"ids": ids})
+                    await module.cmd("center", {"ids": ids, "plan_id": plan["plan_id"], "confirm": True})
+
+                await center([10, 30])
+                saved = json.loads(module.center_backup_path.read_text())
+                plan = await module.cmd("center_plan", {"ids": [20]})
+                driver._maintenance = after
+                with self.assertRaisesRegex(ZeluxError, "预览已失效"):
+                    await module.cmd("center", {"ids": [20], "plan_id": plan["plan_id"], "confirm": True})
+                self.assertEqual(writes, [10, 30])
+                await center([20])
+                combined = json.loads(module.center_backup_path.read_text())
+                self.assertEqual(combined["maintenance"], saved["maintenance"])
+                self.assertEqual({int(k): v["offset"] for k, v in combined["backup"].items()}, original)
+                self.assertEqual(writes, [10, 30, 20])
+                writes.clear()
+                await module.cmd("center_undo", {"confirm": True})
+                self.assertCountEqual(writes, original.keys())
+                self.assertEqual(offsets, original)
+
+    async def test_center_rejects_partial_mirror_and_changed_register_contract(self):
+        driver = self.make()
+        profile = driver._maintenance
+        saved = Module._journal_profile(profile)
+        with tempfile.TemporaryDirectory() as directory:
+            module = self.center_module(driver, directory)
+            module.center_backup_path.write_text(json.dumps({"status": "complete", "maintenance": saved,
+                                                            "backup": {"10": {"offset": 41}}}))
+            partial = [{**j, "id": {10: 20, 20: 10}.get(j["id"], j["id"])} for j in profile["joints"]]
+            driver.center_servos = AsyncMock()
+            driver.restore_center_backup = AsyncMock()
+            for change in ({"joints": partial}, {"register_map": "other"}, {"target": 100}):
+                driver._maintenance = {**profile, **change}
+                for op in ("center", "center_undo"):
+                    with self.assertRaisesRegex(ZeluxError, "备份与当前设备"):
+                        await module.cmd(op, {"ids": [10], "confirm": True})
+            driver.center_servos.assert_not_awaited()
+            driver.restore_center_backup.assert_not_awaited()
+
     async def test_legacy_preflight_failure_archived_only_after_live_offset_checks(self):
         driver = self.make()
         samples = {20: {"pos": 2050, "offset": 0, "torque": False},

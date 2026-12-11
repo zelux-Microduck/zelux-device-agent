@@ -633,8 +633,19 @@ class Module(BaseModule):
         if not record:
             return
         if "maintenance" in record:
-            if record["maintenance"] != self._journal_profile(profile):
-                raise denied("中位备份与当前设备维护配置不同，请检查备份所属设备")
+            current = self._journal_profile(profile)
+            if record["maintenance"] == current:
+                return
+            joints = current["joints"]
+            if (current["profile_id"] == "feetech-hd1910" and current["layout_id"] == "microduck-15"
+                    and current["register_map"] == "feetech-sts-hd1910/v1"
+                    and sorted(j["id"] for j in joints) == sorted(JOINT_IDS)):
+                # robotd lists joints in model order. A leg-bank switch changes only
+                # their displayed IDs; offsets and undo records stay keyed by physical ID.
+                mirrored = [{**j, "id": mirror_leg_id(j["id"], True)} for j in joints]
+                if record["maintenance"] == {**current, "joints": mirrored}:
+                    return
+            raise denied("中位备份与当前设备维护配置不同，请检查备份所属设备")
         elif (profile["profile_id"] != "feetech-hd1910" or profile.get("layout_id") != "microduck-15"
               or {j["id"] for j in profile["joints"]} != set(JOINT_IDS)):
             raise denied("旧版中位备份只支持原 HD-1910 Microduck 关节布局")
@@ -681,7 +692,9 @@ class Module(BaseModule):
         for key, row in backup.items():
             original.setdefault(str(key), row)  # Preserve the first pre-calibration state for undo.
         target = profile["target"]
-        record = {"ts": time.time(), "target": target, "maintenance": self._journal_profile(profile), "ids": sorted(int(key) for key in original),
+        record = {"ts": time.time(), "target": target,
+                  "maintenance": previous.get("maintenance", self._journal_profile(profile)),
+                  "ids": sorted(int(key) for key in original),
                   "status": "prepared", "backup": original,
                   "results": dict(previous.get("results") or {})}
         _write_json(self.center_backup_path, record)
