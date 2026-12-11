@@ -104,7 +104,7 @@ class Hal(abc.ABC):
     async def drive_mouth(self, opening: float) -> None:
         """Normalized driver intent, 0 closed and 1 open."""
 
-    async def robot_init(self) -> dict:
+    async def robot_init(self, *, ground_recovery=False) -> dict:
         """Request controller-owned initialization; no direct servo fallback."""
         raise hardware("robot.init is unavailable on this HAL")
 

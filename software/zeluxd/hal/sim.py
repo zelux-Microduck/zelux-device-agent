@@ -181,7 +181,7 @@ class SimHal(Hal):
             self.goal[sid] = CENTER + r * 651.9   # 2π ↔ 4096
             self.torque[sid] = True
 
-    async def robot_init(self) -> dict:
+    async def robot_init(self, *, ground_recovery=False) -> dict:
         await self.pose('stand')
         return {'accepted': True, 'simulated': True}
 

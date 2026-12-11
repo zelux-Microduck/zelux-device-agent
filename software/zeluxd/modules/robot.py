@@ -9,6 +9,9 @@ import time
 
 from .base import BaseModule
 
+FRESH_SECONDS = 0.25
+HEALTH_INTERVAL = 0.15
+
 
 class Module(BaseModule):
     name = "robot"
@@ -19,6 +22,8 @@ class Module(BaseModule):
         self._sample = None
         self._sample_at = 0.0
         self._arrivals = deque(maxlen=101)
+        self._recovery = None
+        self._recovery_until = 0.0
         self._error = "等待 robotd 实时反馈"
 
     async def start(self):
@@ -47,12 +52,33 @@ class Module(BaseModule):
             "joints", "leg_ids_mirrored", "safety", "t_ns", "loop", "control_loop", "move", "policy", "execution") if k in frame}
         self._error = ""
 
+    def _accept_health(self, reply, sent_at):
+        self._recovery = None
+        health = reply.get("result")
+        if not isinstance(health, dict):
+            return
+        execution = health.get("execution")
+        loop = health.get("control_loop")
+        recovery = execution.get("ground_recovery") if isinstance(execution, dict) else None
+        age = loop.get("last_tick_age_ms") if isinstance(loop, dict) else None
+        if not isinstance(recovery, dict) or type(age) not in (int, float) or not 0 <= age <= 100:
+            return
+        if recovery.get("walk_ready") is True and (
+                health.get("healthy") is not True or (health.get("imu") or {}).get("ready") is not True):
+            recovery = {**recovery, "walk_ready": False}
+        self._recovery = recovery
+        self._recovery_until = sent_at + FRESH_SECONDS - age / 1000
+
     def state(self):
-        age = time.monotonic() - self._sample_at if self._frame else None
-        fresh = age is not None and age < 0.25
+        now = time.monotonic()
+        age = now - self._sample_at if self._frame else None
+        fresh = age is not None and age < FRESH_SECONDS
+        frame = self._frame if fresh else None
+        if frame is not None and self._recovery is not None and now < self._recovery_until:
+            frame = {**frame, "execution": {**(frame.get("execution") or {}), "ground_recovery": self._recovery}}
         rate = ((len(self._arrivals) - 1) / (self._arrivals[-1] - self._arrivals[0])
                 if fresh and len(self._arrivals) > 1 and self._arrivals[-1] > self._arrivals[0] else 0)
-        return {"robot": {"state": self._frame if fresh else None,
+        return {"robot": {"state": frame,
                           "telemetry": {"fresh": fresh, "sample_age_ms": round(age * 1000) if age is not None else None,
                                         "source": "robotd.robot.state", "requested_hz": 50,
                                         "sample_hz": round(rate, 1),
@@ -67,6 +93,7 @@ class Module(BaseModule):
                 # alternating samples when the 50 Hz source has timing jitter.
                 writer.write(b'{"jsonrpc":"2.0","id":1,"method":"robot.subscribe","params":{}}\n')
                 await writer.drain()
+                health_id, pending, sent_at = 1, False, None
                 while True:
                     line = await asyncio.wait_for(reader.readline(), 2)
                     if not line:
@@ -74,13 +101,27 @@ class Module(BaseModule):
                     message = json.loads(line)
                     if not isinstance(message, dict):
                         continue
-                    if message.get("error"):
+                    if pending and message.get("id") == health_id:
+                        self._accept_health(message, sent_at)
+                        pending = False
+                    elif message.get("id") == 1 and message.get("error"):
                         raise ConnectionError(str(message["error"]))
-                    self._accept(message)
+                    else:
+                        self._accept(message)
+                    # Native state carries joint samples. Recovery progress is published
+                    # by robot.health on this same read-only IPC connection.
+                    now = time.monotonic()
+                    if sent_at is None or now - sent_at >= (FRESH_SECONDS if pending else HEALTH_INTERVAL):
+                        health_id += 1
+                        request = {"jsonrpc": "2.0", "id": health_id, "method": "robot.health", "params": {}}
+                        sent_at, pending = now, True
+                        writer.write((json.dumps(request) + "\n").encode())
+                        await writer.drain()
             except (OSError, ValueError, asyncio.TimeoutError) as exc:
                 self._error = str(exc)
             finally:
                 self._frame, self._sample = None, None
+                self._recovery = None
                 self._arrivals.clear()
                 if writer is not None:
                     writer.close()

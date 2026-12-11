@@ -64,11 +64,41 @@ class RobotTelemetryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(module._frame)
             self.assertEqual(json.loads(sent[0])["method"], "robot.subscribe")
             self.assertEqual(json.loads(sent[0])["params"], {})
+            query = json.loads(sent[1])
+            self.assertEqual(query["method"], "robot.health")
+            recovery = {"request_id": 19, "phase": "standing", "walk_ready": True}
+            reply = {"id": query["id"], "result": {"execution": {"ground_recovery": recovery},
+                     "control_loop": {"last_tick_age_ms": 8}, "healthy": True, "imu": {"ready": True}}}
+            for message in [{**reply, "id": query["id"] + 20}, reply]:
+                reader.feed_data((json.dumps(message) + "\n").encode())
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                frame = module.state()["robot"]["state"]
+                if message is reply:
+                    self.assertEqual(frame["execution"]["ground_recovery"], recovery)
+                else:
+                    self.assertNotIn("execution", frame)
             task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await task
         self.assertTrue(closed)
         self.assertIsNone(module.state()["robot"]["state"])
+        self.assertIsNone(module._recovery)
+
+    def test_health_cannot_outlive_its_tick_or_enable_walking_without_ready_sensors(self):
+        module = self.make()
+        health = {"execution": {"ground_recovery": {"phase": "standing", "walk_ready": True}},
+                  "control_loop": {"last_tick_age_ms": 75}, "healthy": True, "imu": {"ready": False}}
+        with patch("zeluxd.modules.robot.time.monotonic", return_value=10.1):
+            module._accept(self.message())
+            module._accept_health({"result": health}, 10)
+            self.assertFalse(module.state()["robot"]["state"]["execution"]["ground_recovery"]["walk_ready"])
+        with patch("zeluxd.modules.robot.time.monotonic", return_value=10.18):
+            module._accept(self.message(124))
+            self.assertNotIn("execution", module.state()["robot"]["state"])
+            health["control_loop"]["last_tick_age_ms"] = 101
+            module._accept_health({"result": health}, 10.18)
+            self.assertNotIn("execution", module.state()["robot"]["state"])
 
     def test_rate_counts_distinct_samples(self):
         module = self.make()

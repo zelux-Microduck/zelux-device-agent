@@ -345,14 +345,17 @@ class RadxaHal(Hal):
         self._intent = {"vx": vx, "vy": vy, "wz": wz, "ts": time.time()}
         await self._robot_motion.move(vx, vy, wz)
 
-    async def drive(self, on: bool) -> dict:
-        return await self._robot_motion.drive(on)
+    async def drive(self, on: bool, *, stand_request_id: int | None = None) -> dict:
+        return await self._robot_motion.drive(on, stand_request_id=stand_request_id)
 
     async def drive_mouth(self, opening: float) -> None:
         await self._robot_motion.mouth(opening)
 
-    async def robot_init(self) -> dict:
-        return await self._robot_motion.init()
+    async def robot_init(self, *, ground_recovery=False) -> dict:
+        return await self._robot_motion.init(ground_recovery=ground_recovery)
+
+    async def cancel_stand(self) -> None:
+        await self._robot_motion.cancel_stand()
 
     async def robot_skill(self, name: str) -> dict:
         return await self._robot_motion.skill(name)

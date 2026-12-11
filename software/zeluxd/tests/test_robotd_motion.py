@@ -541,6 +541,20 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         pad.log_event = lambda *a, **k: None
         return pad
 
+    async def test_departing_owner_releases_stand_without_enabling_or_parking(self):
+        pad = self.session_pad()
+        pad._drive_state, pad._drive_owner, pad._drive_generation = 'stand', 'tab', 7
+        pad.hal = SimpleNamespace(cancel_stand=AsyncMock(), drive=AsyncMock())
+        with self.assertRaisesRegex(Exception, '另一页面'):
+            await pad.cmd('control', {'on': True, '_client_session': 'other', 'force': True})
+        await pad.disconnect_session('other')
+        pad.hal.cancel_stand.assert_not_awaited()
+        await pad.disconnect_session('tab')
+        pad.hal.cancel_stand.assert_awaited_once_with()
+        pad.hal.drive.assert_not_awaited()
+        self.assertIsNone(pad._drive_owner)
+        self.assertFalse(pad._armed)
+
     async def test_late_enable_reply_or_failure_cannot_overwrite_new_owner(self):
         for fail in (False, True):
             pad = self.session_pad()
@@ -822,6 +836,15 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result['accepted'])
         self.assertFalse(pad._armed)
         self.assertEqual(pad._target, (0, 0, 0))
+        pad._drive_owner = 'stand-page'
+        frame = {'_client_session': 'stand-page', 'lease_generation': 0,
+                 'seq': 2, 'ly': -1, 'lt': 1}
+        self.assertFalse(pad._op_sticks(frame)['accepted'])
+        self.assertEqual(pad._seq, 2)
+        self.assertEqual(pad._axes, dict(lx=0, ly=0, rx=0, ry=0))
+        self.assertEqual(pad._target, (0, 0, 0))
+        pad._armed, pad._source, pad._dropped = True, 'virtual', 0
+        self.assertTrue(pad._op_sticks(frame)['dropped'])
 
     async def test_legacy_start_preserves_control_session(self):
         pad = object.__new__(Pad)
@@ -942,6 +965,36 @@ class MotionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await client.drive(True)
         self.assertEqual(client.call.await_count, 1)
+
+    async def test_stand_handoff_matches_live_request_before_driver_acquisition(self):
+        recovery = {'phase': 'standing', 'walk_ready': True, 'request_id': 7}
+        for current, age, requested in [(None, 10, 7), (recovery, 101, 7), (recovery, 10, 6), (recovery, 10, None),
+                                         ({**recovery, 'phase': 'recovering'}, 10, 7),
+                                         ({**recovery, 'walk_ready': False}, 10, 7)]:
+            with self.subTest(status=current, age=age, requested=requested):
+                client = RobotdMotion('/test')
+                client._stand_id = 7
+                client._drive_writer = object()
+                health = {'healthy': True, 'imu': {'ready': True}, 'control_loop': {'last_tick_age_ms': age},
+                          'execution': {'ground_recovery': current}}
+                client.call = AsyncMock(side_effect=[{'active': False}, health])
+                client._begin_driver_session = AsyncMock()
+                with self.assertRaises(RuntimeError):
+                    await client.drive(True, stand_request_id=requested)
+                client._begin_driver_session.assert_not_awaited()
+                self.assertFalse(client.enabled)
+
+        client = RobotdMotion('/test')
+        health = {'healthy': True, 'imu': {'ready': True}, 'control_loop': {'last_tick_age_ms': 10},
+                  'execution': {'ground_recovery': recovery}}
+        client.call = AsyncMock(side_effect=[{'active': False}, health, {'accepted': True},
+                                             {'accepted': True}, {'accepted': True}])
+        client._begin_driver_session = AsyncMock()
+        client._wait_execution = AsyncMock(return_value={'execution': {'state': 'policy'}})
+        client._stand_id = 7
+        client._drive_writer = object()
+        await client.drive(True, stand_request_id=7)
+        client.call.assert_awaited_with('robot.enable', {'on': True, 'stand_request_id': 7})
 
     async def test_enable_clears_old_mouth_and_twist_and_maps_velocity(self):
         client = RobotdMotion('/test')

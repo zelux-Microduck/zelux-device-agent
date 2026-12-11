@@ -14,6 +14,10 @@ class RobotdRefused(RuntimeError):
     """A valid negative reply is not a broken driver socket."""
 
 
+class RobotdMethodNotFound(RuntimeError):
+    """The connected robotd does not implement this method for this configuration."""
+
+
 class RobotdMotion:
     def __init__(self, path):
         self.path = str(path)
@@ -22,6 +26,7 @@ class RobotdMotion:
         self._control_lock = asyncio.Lock()
         self._drive_reader = None
         self._drive_writer = None
+        self._stand_id = None
         self._drive_rpc_lock = asyncio.Lock()
         self._rpc_id = 0
 
@@ -41,7 +46,10 @@ class RobotdMotion:
             if message.get('id') != request_id:
                 continue
             if message.get('error'):
-                raise RuntimeError(str(message['error']))
+                error = message['error']
+                if isinstance(error, dict) and error.get('code') == -32601:
+                    raise RobotdMethodNotFound(str(error.get('message') or method))
+                raise RuntimeError(str(error))
             result = message.get('result')
             if not isinstance(result, dict):
                 raise RuntimeError('missing robotd result')
@@ -128,6 +136,7 @@ class RobotdMotion:
     async def _close_driver_session(self):
         reader, writer = self._drive_reader, self._drive_writer
         self._drive_reader = self._drive_writer = None
+        self._stand_id = None
         self.enabled = False
         if writer is not None:
             writer.close()
@@ -136,7 +145,7 @@ class RobotdMotion:
             except (OSError, AttributeError):
                 pass
 
-    async def drive(self, on):
+    async def drive(self, on, *, stand_request_id=None):
         # Invalidate an in-flight enable before waiting for the serialized RPC path.  This
         # makes an exit/relax request a barrier: an older enable cannot re-arm after it.
         self.inhibit()
@@ -144,17 +153,55 @@ class RobotdMotion:
         async with self._control_lock:
             if epoch != self._epoch:
                 raise RuntimeError('驾驶请求已被更新的控制操作取代')
-            return await self._drive(on, epoch)
+            return await self._drive(on, epoch, stand_request_id)
 
-    async def init(self):
-        """Queue home initialization only; never enable a policy."""
+    async def init(self, *, ground_recovery=False):
+        """Request a stand on this robotd. Older peers only offer the HOME command."""
+        epoch = self._epoch
         async with self._control_lock:
-            if self.enabled:
+            if self.enabled or epoch != self._epoch:
                 raise RuntimeError('Exit driving before robot.init')
-            result = await self.call('robot.init')
-        if result.get('accepted') is not True:
-            raise RuntimeError(result.get('reason') or 'robotd did not accept init request')
-        return result
+            if not ground_recovery:
+                if self._stand_id is not None:
+                    raise RuntimeError('请先结束当前起身会话')
+                result = await self.call('robot.init')
+                if result.get('accepted') is not True:
+                    raise RuntimeError(result.get('reason') or 'robotd did not accept init request')
+                return {**result, 'legacy_home': True}
+            if self._drive_writer is None:
+                self._drive_reader, self._drive_writer = await asyncio.wait_for(
+                    asyncio.open_unix_connection(self.path, limit=65536), 1.0)
+            keep = False
+            try:
+                async with asyncio.timeout(1.0), self._drive_rpc_lock:
+                    if epoch != self._epoch:
+                        raise RuntimeError('起身请求已取消')
+                    try:
+                        recovery = await self._exchange(self._drive_reader, self._drive_writer, 'robot.standUp')
+                    except RobotdMethodNotFound:
+                        # Only a peer that explicitly lacks recovery can receive the legacy command.
+                        if epoch != self._epoch:
+                            raise RuntimeError('起身请求已取消')
+                        result = await self._exchange(self._drive_reader, self._drive_writer, 'robot.init')
+                        if result.get('accepted') is not True:
+                            raise RuntimeError(result.get('reason') or 'robotd did not accept init request')
+                        return {**result, 'legacy_home': True}
+                if epoch != self._epoch:
+                    raise RuntimeError('起身请求已取消')
+                if type(recovery.get('request_id')) is not int or recovery['request_id'] <= 0:
+                    raise RuntimeError('主控未返回有效的起身请求编号')
+                # Robotd grants the stand to this peer. EOF cancels it, including in standby.
+                self._stand_id = recovery['request_id']
+                keep = True
+                return {'accepted': True, 'ground_recovery': recovery}
+            finally:
+                if not keep:
+                    await self._close_driver_session()
+
+    async def cancel_stand(self):
+        async with self._control_lock:
+            if self._stand_id is not None:
+                await self._close_driver_session()
 
     async def skill(self, name):
         """Trigger a loaded network on the existing driver, without implicit enable."""
@@ -169,7 +216,7 @@ class RobotdMotion:
                 raise RuntimeError(result.get('reason') or 'robotd 未确认动作请求')
             return result
 
-    async def _drive(self, on, epoch):
+    async def _drive(self, on, epoch, stand_request_id=None):
         self.enabled = False
         if on:
             try:
@@ -179,6 +226,18 @@ class RobotdMotion:
                 health = await self.call('robot.health')
                 if health.get('healthy') is not True or (health.get('imu') or {}).get('ready') is not True:
                     raise RuntimeError('暂不能驾驶：' + (health.get('reason') or 'IMU 或控制系统未就绪'))
+                recovery = (health.get('execution') or {}).get('ground_recovery')
+                if (stand_request_id is not None or self._stand_id is not None
+                        or (isinstance(recovery, dict) and recovery.get('phase') != 'idle')):
+                    age = (health.get('control_loop') or {}).get('last_tick_age_ms')
+                    if (not isinstance(recovery, dict) or recovery.get('phase') != 'standing'
+                            or recovery.get('walk_ready') is not True or type(age) not in (int, float)
+                            or not 0 <= age <= 100 or type(recovery.get('request_id')) is not int
+                            or recovery['request_id'] <= 0):
+                        raise RuntimeError('请等待主控确认本次起身已站稳，再点开始走')
+                    if (type(stand_request_id) is not int or stand_request_id != self._stand_id
+                            or stand_request_id != recovery['request_id'] or self._drive_writer is None):
+                        raise RuntimeError('起身请求已更新，请重新确认站姿')
                 # Robotd binds this lease to this socket peer; retain one connection through
                 # control, including failures after the lease is granted.
                 await self._begin_driver_session()
@@ -189,7 +248,8 @@ class RobotdMotion:
                 if epoch != self._epoch:
                     raise RuntimeError('驾驶请求已被急停取消，请重新确认')
             except BaseException:
-                await self._close_driver_session()
+                if self._stand_id is None:
+                    await self._close_driver_session()
                 raise
         else:
             try:
@@ -216,7 +276,10 @@ class RobotdMotion:
         if epoch != self._epoch:
             raise RuntimeError('驾驶请求已被急停取消，请重新确认')
         try:
-            result = await self.call('robot.enable', {'on': bool(on)})
+            enable = {'on': bool(on)}
+            if stand_request_id is not None:
+                enable['stand_request_id'] = stand_request_id
+            result = await self.call('robot.enable', enable)
             if result.get('accepted') is not True:
                 raise RuntimeError('robotd did not confirm enable request')
             if epoch != self._epoch:
@@ -238,6 +301,7 @@ class RobotdMotion:
                 await self._close_driver_session()
             raise
         self.enabled = True
+        self._stand_id = None
         return {**result, 'execution': health['execution'],
                 'note': 'robotd 已确认策略启用'}
 

@@ -208,7 +208,7 @@ class Module(BaseModule):
         if op == "key":
             return await self._op_key(args)
         if op == "init":
-            return await self._op_init()
+            return await self._op_init(args)
         if op == "watch":
             self._watch = bool(args.get("on", True))
             return {"watching": self._watch}
@@ -260,6 +260,9 @@ class Module(BaseModule):
         if any(type(v) not in (int, float) or not 0 <= v <= 1 for v in triggers):
             raise denied("扳机 lt、rt 必须是 0 到 1 的数值")
         self._seq = seq
+        if self.config.mode in ("radxa", "linux") and not self._armed:
+            # Consume its sequence so an early frame cannot be replayed after handoff.
+            return {"accepted": False, "reason": self._note or "请先启动策略", "seq": seq}
         self._source = "virtual"
         self._virtual_at = time.monotonic()
         self._lost_at = 0.0
@@ -278,9 +281,6 @@ class Module(BaseModule):
         rx, ry = self._clamp1(args.get("rx", 0)), self._clamp1(args.get("ry", 0))
         self._axes.update({"lx": lx, "ly": ly, "rx": rx, "ry": ry})
         self._last_sticks = time.monotonic()
-        if self.config.mode in ("radxa", "linux") and not self._armed:
-            self._target = (0.0, 0.0, 0.0)
-            return {"accepted": False, "reason": self._note or "请先启动策略", "seq": seq}
         self._armed = True
         self._mouth_target = max(triggers)
 
@@ -306,6 +306,13 @@ class Module(BaseModule):
             raise denied("驾驶开关必须是 true 或 false")
         owner = args.get("_client_session")
         generation = args.get("lease_generation")
+        standing = self._drive_state == "stand"
+        if standing and on and not policy_only:
+            if self._drive_owner != owner:
+                raise denied("另一页面持有起身请求")
+            if ownership_only:
+                return {"armed": False, "drive_state": "owned", "lease_generation": self._drive_generation}
+            policy_only, generation = True, self._drive_generation
         if ownership_only and on:
             if not isinstance(owner, str) or not owner:
                 raise denied("遥控必须来自有效的网页会话")
@@ -349,10 +356,13 @@ class Module(BaseModule):
             self._mouth_target = 0.0
             self._set_target(0.0, 0.0, 0.0)
             self._applied = (0.0, 0.0, 0.0)
-            await self._send_speed(0.0, 0.0, 0.0)
+            if standing:
+                await self.hal.cancel_stand()
+            else:
+                await self._send_speed(0.0, 0.0, 0.0)
             if self._drive_generation != exiting_generation:
                 raise denied("退出驾驶请求已被更新的控制会话取代")
-            if self.config.mode in ("radxa", "linux") and not ownership_only:
+            if self.config.mode in ("radxa", "linux") and not ownership_only and not standing:
                 self._drive_state = "exiting"
                 try:
                     result = await self.hal.drive(False)
@@ -374,6 +384,8 @@ class Module(BaseModule):
             self._note = ("已释放网页控制权并请求停车；未关闭策略" if ownership_only else
                           "策略关闭已确认；网页控制权保留" if policy_only else
                           "已退出驾驶；策略关闭已确认")
+            if standing:
+                self._note = "已结束本次起身会话"
             if result.get("warning"):
                 self._note = str(result["warning"])
             self.log_event(self._note, cat="pad")
@@ -406,13 +418,16 @@ class Module(BaseModule):
                         "lease_generation": self._drive_generation}
             self._drive_state = "enabling"
             try:
-                result = await self.hal.drive(True)
+                if "stand_request_id" in args:
+                    result = await self.hal.drive(True, stand_request_id=args["stand_request_id"])
+                else:
+                    result = await self.hal.drive(True)
             except Exception as exc:
                 if self._drive_generation != enabling_generation or self._drive_owner != owner:
                     raise denied("驾驶请求已被更新的控制会话取代") from exc
                 self._drive_state = "fault"
                 if policy_only:
-                    self._drive_state = "owned"
+                    self._drive_state = "stand" if standing else "owned"
                     self._note = f"无法启用策略：{exc}"
                 else:
                     self.inhibit(f"无法启用驾驶：{exc}")
@@ -569,18 +584,34 @@ class Module(BaseModule):
         return {"forgotten": True}
 
     # ---------------- 按键 ----------------
-    async def _op_init(self) -> dict:
-        """Virtual Start queues robot.init; driving is always explicit."""
-        if self._armed or self._drive_owner:
+    async def _op_init(self, args) -> dict:
+        """Virtual Start requests standing. Only the controller can confirm it."""
+        owner = args.get('_client_session')
+        if not isinstance(owner, str) or not owner:
+            raise denied('起身必须来自有效的网页会话')
+        if self._armed or (self._drive_owner and self._drive_owner != owner):
             raise denied('请先停下并释放网页控制权，再初始化站姿')
+        generation = self._drive_generation
         try:
-            result = await self.hal.robot_init()
+            result = await self.hal.robot_init(ground_recovery=args.get('ground_recovery') is True)
         except Exception as exc:
-            raise hardware(f'robot.init failed: {exc}') from exc
+            raise hardware(f'站姿请求失败：{exc}') from exc
         if result.get('accepted') is not True:
             raise denied(result.get('reason') or 'robotd did not accept init request')
-        self._note = '已接受 robot.init 请求；请等待站姿确认，再点开始走'
-        self.log_event('Virtual Start: robot.init accepted; driving not enabled', cat='pad')
+        if result.get('ground_recovery'):
+            if self._drive_generation != generation:
+                await self.hal.cancel_stand()
+                raise denied('起身请求已取消')
+            if not self._drive_owner:
+                self._drive_generation += 1
+                self._drive_owner = owner
+                self._retired_drive_lease = None
+                self._seq = -1
+            self._drive_state = 'stand'
+            result = {**result, 'lease_generation': self._drive_generation}
+        self._note = ('起身请求已接受，等待主控反馈' if result.get('ground_recovery')
+                      else '已请求关节回中，请人工确认机身直立')
+        self.log_event(self._note, cat='pad')
         return {**result, 'init_requested': True, 'drive_enabled': False}
 
     async def _op_key(self, args: dict) -> dict:
