@@ -83,7 +83,19 @@ class RobotTelemetryTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.assertTrue(closed)
         self.assertIsNone(module.state()["robot"]["state"])
-        self.assertIsNone(module._recovery)
+        self.assertIsNone(module._execution)
+
+    def test_walk_fault_uses_live_health_even_without_a_recovery_request(self):
+        module = self.make()
+        execution = {"state": "fault", "policy_enabled": False, "fault": "walk IMU feedback timed out"}
+        health = {"execution": execution, "control_loop": {"last_tick_age_ms": 20}}
+        with patch("zeluxd.modules.robot.time.monotonic", return_value=10):
+            module._accept(self.message())
+            module._accept_health({"result": health}, 10)
+            self.assertEqual(module.state()["robot"]["state"]["execution"], execution)
+        with patch("zeluxd.modules.robot.time.monotonic", return_value=10.24):
+            module._accept(self.message(124))
+            self.assertNotIn("execution", module.state()["robot"]["state"])
 
     def test_health_cannot_outlive_its_tick_or_enable_walking_without_ready_sensors(self):
         module = self.make()

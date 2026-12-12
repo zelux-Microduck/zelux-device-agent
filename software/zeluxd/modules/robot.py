@@ -22,8 +22,8 @@ class Module(BaseModule):
         self._sample = None
         self._sample_at = 0.0
         self._arrivals = deque(maxlen=101)
-        self._recovery = None
-        self._recovery_until = 0.0
+        self._execution = None
+        self._execution_until = 0.0
         self._error = "等待 robotd 实时反馈"
 
     async def start(self):
@@ -53,7 +53,7 @@ class Module(BaseModule):
         self._error = ""
 
     def _accept_health(self, reply, sent_at):
-        self._recovery = None
+        self._execution = None
         health = reply.get("result")
         if not isinstance(health, dict):
             return
@@ -61,21 +61,23 @@ class Module(BaseModule):
         loop = health.get("control_loop")
         recovery = execution.get("ground_recovery") if isinstance(execution, dict) else None
         age = loop.get("last_tick_age_ms") if isinstance(loop, dict) else None
-        if not isinstance(recovery, dict) or type(age) not in (int, float) or not 0 <= age <= 100:
+        if not isinstance(execution, dict) or type(age) not in (int, float) or not 0 <= age <= 100:
             return
-        if recovery.get("walk_ready") is True and (
-                health.get("healthy") is not True or (health.get("imu") or {}).get("ready") is not True):
-            recovery = {**recovery, "walk_ready": False}
-        self._recovery = recovery
-        self._recovery_until = sent_at + FRESH_SECONDS - age / 1000
+        self._execution = {k: execution[k] for k in ("state", "policy_enabled", "fault") if k in execution}
+        if isinstance(recovery, dict):
+            if recovery.get("walk_ready") is True and (
+                    health.get("healthy") is not True or (health.get("imu") or {}).get("ready") is not True):
+                recovery = {**recovery, "walk_ready": False}
+            self._execution["ground_recovery"] = recovery
+        self._execution_until = sent_at + FRESH_SECONDS - age / 1000
 
     def state(self):
         now = time.monotonic()
         age = now - self._sample_at if self._frame else None
         fresh = age is not None and age < FRESH_SECONDS
         frame = self._frame if fresh else None
-        if frame is not None and self._recovery is not None and now < self._recovery_until:
-            frame = {**frame, "execution": {**(frame.get("execution") or {}), "ground_recovery": self._recovery}}
+        if frame is not None and self._execution is not None and now < self._execution_until:
+            frame = {**frame, "execution": {**(frame.get("execution") or {}), **self._execution}}
         rate = ((len(self._arrivals) - 1) / (self._arrivals[-1] - self._arrivals[0])
                 if fresh and len(self._arrivals) > 1 and self._arrivals[-1] > self._arrivals[0] else 0)
         return {"robot": {"state": frame,
@@ -121,7 +123,7 @@ class Module(BaseModule):
                 self._error = str(exc)
             finally:
                 self._frame, self._sample = None, None
-                self._recovery = None
+                self._execution = None
                 self._arrivals.clear()
                 if writer is not None:
                     writer.close()
