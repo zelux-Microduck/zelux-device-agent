@@ -234,6 +234,32 @@ class BuiltinSkillsTest(Base):
         self.assertTrue(self.hal.goals, "动作没到 HAL：ctx→事件循环 的线程安全入口断了")
         self.assertEqual(self.hal.goals[0].get("torque"), True, "点头前要先给颈部上力")
 
+    async def test_confirmed_forward_has_only_one_final_stop(self) -> None:
+        proposal = await self.mod.handle_text("往前走", source="voice")
+        self.assertTrue(proposal["data"]["confirmation_required"])
+        self.assertEqual(self.hal.moves, [])
+        reply = await self.mod.handle_text("确认执行", source="voice")
+        self.assertEqual(reply["data"]["action"], "forward")
+        async with asyncio.timeout(4):
+            while not self.hal.moves or self.mod._motion_futs:
+                await asyncio.sleep(.02)
+        self.assertGreater(len(self.hal.moves), 1)
+        self.assertEqual(self.hal.moves[-1], (0.0, 0.0, 0.0))
+        self.assertEqual(set(self.hal.moves[:-1]), {(0.15, 0.0, 0.0)})
+        self.assertEqual(self.mod.llm.calls, 0)
+
+    async def test_voice_stop_does_not_restart_forward(self) -> None:
+        await self.mod.handle_text("往前走", source="voice")
+        await self.mod.handle_text("确认执行", source="voice")
+        async with asyncio.timeout(2):
+            while not self.hal.moves:
+                await asyncio.sleep(.01)
+        await self.mod.handle_text("停下", source="voice")
+        stopped = self.hal.moves.index((0.0, 0.0, 0.0))
+        # A delayed second request used to start 350 ms after confirmation.
+        await asyncio.sleep(.5)
+        self.assertEqual(set(self.hal.moves[stopped:]), {(0.0, 0.0, 0.0)})
+
     async def test_latency_breakdown_recorded(self) -> None:
         await self.mod.handle_text("现在几点")
         st = self.mod.state()["ai"]

@@ -2,8 +2,7 @@
 
 两个硬约束：
 
-1. **必须先回话再动**。走路要 600 ms，等它走完再说话，用户以为没听见。
-   所以动作丢进后台线程，handler 立刻返回一句话 —— 这是 2 秒指标在动作类技能里的做法。
+1. 动作异步执行，handler 返回的答复表示已发出动作请求。
 2. **限速与急停不在这个文件里**。`ctx.move/pose/head` 会统一排队（间隔 ≥250 ms）、
    限幅（vx ≤0.25、wz ≤0.7、头 ≤20°/25°），每一步复查 `hub.estop`，
    急停一按就停手并回中位。技能作者改不了这些，也不该改。
@@ -55,8 +54,12 @@ def run(ctx, text, args) -> dict:
         "look_up": "好，抬头看看。",
     }[kind]
 
-    # 动作在后台跑：用户先听到回应，动起来才有"听懂"的感觉
-    threading.Thread(target=_perform, args=(ctx, kind), daemon=True).start()
+    if kind == "forward":
+        # ctx.move queues a timed velocity and sends zero when its timer ends.
+        # Keep the original 950 ms window under one cancellable request.
+        ctx.move(vx=0.15, ms=950)
+    else:
+        threading.Thread(target=_perform, args=(ctx, kind), daemon=True).start()
     return _said(speech, action=kind)
 
 
@@ -72,10 +75,6 @@ def _perform(ctx, kind: str) -> None:
             ctx.head(yaw=-18, ms=260)
         elif kind == "look_up":
             ctx.head(pitch=10, ms=300)
-        elif kind == "forward":
-            ctx.move(vx=0.15, ms=600)
-            time.sleep(0.35)
-            ctx.move(vx=0.15, ms=600)
         elif kind == "back":
             ctx.move(vx=-0.12, ms=500)
         elif kind == "spin":
