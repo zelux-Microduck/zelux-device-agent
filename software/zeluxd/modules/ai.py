@@ -1636,6 +1636,12 @@ class Module(BaseModule):
             self.emit("ai.reply", {"text": speech, "source": "dialog"})
             return {"ok": True, "speech": speech, "source": "dialog"}
 
+        if pending and self.pipeline.capture.owner == "@wake" and self.pipeline.capture.session == owner:
+            speech = "没听清确认口令，动作已取消。"
+            await self.pipeline.say(speech)
+            self.emit("ai.reply", {"text": speech, "source": "confirmation"})
+            return {"ok": True, "speech": speech, "source": "confirmation"}
+
         try:
             route = self.registry.match(text)
         except Exception:
@@ -1718,7 +1724,10 @@ class Module(BaseModule):
                     owner = self._turn_tasks[asyncio.current_task()]
                     self._pending_actions[owner] = (_now() + 30, Route(skill, dict(args), text), text, control)
                     description = MOTION_LABELS[action] if action else text[:40]
-                    return {"speech": f"准备执行「{description}」，请说确认执行。",
+                    instruction = "请说确认执行。"
+                    if self.pipeline.capture.owner == "@wake" and self.pipeline.capture.session == owner:
+                        instruction = "确认请说「确认执行」。听到滴声再回答。"
+                    return {"speech": f"准备执行「{description}」，{instruction}",
                             "data": {"confirmation_required": True, **({"action": action} if action else {})}}
             out = await asyncio.wait_for(
                 asyncio.to_thread(self._call_handler, skill, text, args), timeout=SKILL_TIMEOUT)

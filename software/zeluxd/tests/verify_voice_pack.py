@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import wave
@@ -96,6 +97,11 @@ async def verify(args, tmp):
                           "engine_pids": pids}, ensure_ascii=False), flush=True)
         if negative or not positive:
             raise RuntimeError("Unexpected keyword result for positive or negative WAV")
+        await runtime.speak(sink, "确认执行", modes["tts"], "local-huayan", lambda _: None)
+        confirmation = await runtime.recognize(mono16k(sink.wav), "sherpa")
+        print(json.dumps({"recognized_confirmation": confirmation}, ensure_ascii=False), flush=True)
+        if re.sub(r"[\s。！？!?，,.]", "", confirmation or "") != "确认执行":
+            raise RuntimeError("Offline ASR did not recognize the motion confirmation")
         if [runtime.proc.pid, runtime._piper_proc.pid] != pids:
             raise RuntimeError("Resident model process was replaced during verification")
     finally:

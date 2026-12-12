@@ -21,7 +21,7 @@ from zeluxd.errors import ZeluxError
 from zeluxd.host_audio import HostAudio
 from zeluxd.tests.test_host_audio import Device
 from zeluxd.voice_capture import _speech_threshold, ac_rms
-from zeluxd.tests.test_skills import FakeLLM, REAL_SKILLS, make_module
+from zeluxd.tests.test_skills import FakeLLM, REAL_SKILLS, driving_fixture, make_module
 
 
 def wav_bytes():
@@ -621,6 +621,89 @@ for line in sys.stdin:
         self.assertFalse(audio.status()["capture_active"])
         self.assertTrue(devices[0].closed)
         self.pipe.runtime.recognize.assert_not_awaited()
+
+    async def run_wake_confirmation(self, answer):
+        driving_fixture(self.mod)
+        self.mod.voice_motion.execute = AsyncMock(return_value={"speech": "前进指令已结束。"})
+        audio, devices, _, incoming, allow, _ = await self.wake_at_handoff()
+        capture = self.pipe.capture
+        dialog = capture.task
+        self.pipe.runtime.wake.return_value = False
+        self.pipe.runtime.recognize.side_effect = ["向前走", "确认执行"]
+        quiet = bytes(640)
+        voice = struct.pack("<hh", -750, 750) * 160
+        prompt_echo = struct.pack("<hh", -4900, 4900) * 160
+        prompt_played = False
+        capture_devices_at_confirmation = []
+        async def speak(text):
+            nonlocal prompt_played
+            self.hal.said.append(text)
+            if "听到滴声" in text:
+                prompt_played = True
+                for _ in range(8):
+                    incoming.put(prompt_echo)
+                await asyncio.sleep(.23)
+            else:
+                capture.finish = True
+            return True
+        async def cue(tone, rate, channels, *, kind, on_started):
+            on_started()
+            if not prompt_played:
+                for frame in [quiet] * 9 + [voice] * 6 + [quiet] * 28:
+                    incoming.put(frame)
+                return
+            capture_devices_at_confirmation.extend(d for d in devices if d.direction == "capture" and not d.closed)
+            for offset in range(0, len(tone), 640):
+                block = tone[offset:offset+640]
+                if answer:
+                    mixed = [v + (-750 if i % 2 == 0 else 750)
+                             for i, (v,) in enumerate(struct.iter_unpack("<h", block))]
+                    block = struct.pack("<320h", *mixed)
+                incoming.put(block)
+                await asyncio.sleep(.02)
+            for frame in ([voice] * 4 if answer else []) + [quiet] * 28:
+                incoming.put(frame)
+        self.hal.speak = speak
+        audio.play_pcm = cue
+        allow.set()
+        await asyncio.wait_for(dialog, 13)
+        self.assertEqual(capture_devices_at_confirmation, [devices[0]])
+        self.assertTrue(prompt_played)
+        self.assertEqual(self.mod.llm.calls, 0)
+        self.assertFalse(self.mod._pending_actions)
+        self.assertNotIn("ai.error", self.hub.names())
+
+    async def test_confirm_spoken_over_the_listen_cue_executes_once(self):
+        await self.run_wake_confirmation(answer=True)
+        self.mod.voice_motion.execute.assert_awaited_once()
+        self.assertEqual(self.pipe.runtime.recognize.await_count, 2)
+        pcm, _ = self.pipe.runtime.recognize.await_args_list[1].args
+        self.assertNotIn(struct.pack("<hh", -4900, 4900) * 160, pcm)
+        self.assertGreater(ac_rms(pcm[:640]), 450)
+        self.assertIn("前进指令已结束。", self.hal.said)
+
+    async def test_prompt_echo_and_confirmation_cue_alone_cancel_the_action(self):
+        await self.run_wake_confirmation(answer=False)
+        self.mod.voice_motion.execute.assert_not_awaited()
+        self.pipe.runtime.recognize.assert_awaited_once()
+        self.assertIn("没有听到确认，动作已取消。", self.hal.said)
+
+    async def test_last_wake_turn_can_confirm_and_an_ambiguous_reply_cannot_execute(self):
+        driving_fixture(self.mod)
+        capture = self.pipe.capture
+        submit = self.mod.voice_motion.execute = AsyncMock(return_value={"speech": "动作已结束。"})
+        for answer, expected in (("不要确认执行", 0), ("确认执行", 1)):
+            with self.subTest(answer=answer):
+                capture._utterance = AsyncMock(return_value=bytes(3200))
+                self.pipe.runtime.recognize.side_effect = ["现在几点"] * 5 + ["前进", answer]
+                capture.command(True, "@wake", f"last-{expected}")
+                await asyncio.wait_for(capture.task, 4)
+                self.assertEqual(capture._utterance.await_count, 7)
+                self.assertTrue(capture._utterance.await_args.kwargs["confirmation"])
+                self.assertEqual(submit.await_count, expected)
+                self.assertEqual(self.mod.llm.calls, 0)
+                self.assertFalse(self.mod._pending_actions)
+                self.assertNotIn("ai.error", self.hub.names())
 
     async def test_motion_confirmation_is_bound_to_owner_and_not_replayed(self):
         await self.mod.handle_text("点头", conversation="a")

@@ -170,7 +170,7 @@ class VoiceCapture:
             if self.audio:
                 self.audio.set_dialog_active(False)
 
-    async def _wake_feedback(self, sub):
+    async def _listen_cue(self, sub, *, confirmation):
         started = asyncio.Event()
         async def play():
             try:
@@ -209,13 +209,15 @@ class VoiceCapture:
         finally:
             cue.cancel()
             await asyncio.gather(cue, return_exceptions=True)
-        self.mod.log.info("voice.wake feedback=%s elapsed_ms=%d", result, round((loop.time() - began) * 1000))
+        self.mod.log.info("voice.%s feedback=%s elapsed_ms=%d", "confirmation" if confirmation else "wake",
+                          result, round((loop.time() - began) * 1000))
         if not self.finish:
             self.phase, self.listening = "listening", True
-            self.mod.emit("ai.wake_ready", {"session_id": self.session, "cue": result})
+            if not confirmation:
+                self.mod.emit("ai.wake_ready", {"session_id": self.session, "cue": result})
         return pending, started.is_set()
 
-    async def _utterance(self, automatic, capture_ready=None, *, after_wake=False):
+    async def _utterance(self, automatic, capture_ready=None, *, after_wake=False, confirmation=False):
         buf = bytearray()
         before = deque(maxlen=12)
         quiet, voiced = 0, False
@@ -225,7 +227,9 @@ class VoiceCapture:
         async with self.audio.capture(mode="mono", strict=True) as sub:
             if capture_ready is not None:
                 capture_ready.set()
-            pending, cue_started = await self._wake_feedback(sub) if after_wake else (deque(), False)
+            pending, cue_started = deque(), False
+            if after_wake or confirmation:
+                pending, cue_started = await self._listen_cue(sub, confirmation=confirmation)
             until = time.monotonic() + (7 if automatic else 30)
             while not self.finish and time.monotonic() < until:
                 try:
@@ -293,25 +297,36 @@ class VoiceCapture:
                     break
         return bytes(buf)
 
+    async def _missed_confirmation(self, session):
+        self.mod.forget_conversation(session)
+        message = "没有听到确认，动作已取消。"
+        self.mod.emit("ai.reply", {"text": message, "source": "confirmation"})
+        await self.pipe.say(message, owner=session)
+        await self.pipe.wait_silent()
+
     async def _dialog(self, session, owner, capture_ready):
         automatic = owner == "@wake"
+        confirmation = False
         try:
-            for turn in range(6 if automatic else 1):
+            # Reserve a reply to a proposal made on the last normal turn.
+            for turn in range(7 if automatic else 1):
                 first = automatic and turn == 0
                 self.listening = not first
                 self.phase = "wake_feedback" if first else "listening"
                 recorded_at = time.monotonic()
-                pcm = await self._utterance(automatic, capture_ready, after_wake=first)
+                pcm = await self._utterance(automatic, capture_ready, after_wake=first, confirmation=confirmation)
                 if automatic:
                     self.mod.log.info("voice.wake %s=%s turn=%d elapsed_ms=%d audio_ms=%d",
-                                      "first_turn" if first else "followup",
+                                      "first_turn" if first else "confirmation" if confirmation else "followup",
                                       "captured" if pcm else "idle", turn + 1, round((time.monotonic()-recorded_at)*1000),
                                       len(pcm) // 32)
                 capture_ready = None
                 self.listening = False
                 self.phase = "processing"
                 if len(pcm) < 2560:
-                    if not automatic:
+                    if confirmation:
+                        await self._missed_confirmation(session)
+                    elif not automatic:
                         self.mod.emit("ai.error", {"error": "录音太短，请按住重说。", "session_id": session})
                     return
                 started = time.perf_counter()
@@ -325,14 +340,22 @@ class VoiceCapture:
                                       round((time.perf_counter()-started)*1000))
                 self.mod.emit("ai.asr_final", {"text": text, "session_id": session})
                 if not text:
-                    self.mod.emit("ai.error", {"error": "没听清，请重说。", "session_id": session})
+                    if confirmation:
+                        await self._missed_confirmation(session)
+                    else:
+                        self.mod.emit("ai.error", {"error": "没听清，请重说。", "session_id": session})
                     return
-                await self.mod.handle_text(text, source="voice", conversation=session if automatic else owner,
-                                           t0=started, asr_ms=round((time.perf_counter()-started)*1000))
+                reply = await self.mod.handle_text(text, source="voice", conversation=session if automatic else owner,
+                                                   t0=started, asr_ms=round((time.perf_counter()-started)*1000))
                 await self.pipe.wait_silent()
                 if not automatic or self.finish or any(word in text for word in ("再见", "退出对话", "结束对话")):
                     return
-                await asyncio.sleep(0.25)
+                data = reply.get("data")
+                confirmation = isinstance(data, dict) and data.get("confirmation_required") is True
+                if not confirmation:
+                    if turn >= 5:
+                        return
+                    await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -354,13 +377,17 @@ class VoiceCapture:
         # Keep the KWS subscription until the strict subscriber shares the same open PCM.
         ready = asyncio.Event()
         self.command(True, "@wake", uuid.uuid4().hex, capture_ready=ready)
-        self.task.add_done_callback(lambda _: ready.set())  # acquisition failed or was cancelled
+        dialog = self.task
+        dialog.add_done_callback(lambda _: ready.set())  # acquisition failed or was cancelled
         try:
             await ready.wait()
         except asyncio.CancelledError:
             # Disabling wake stops this monitor without disrupting the accepted question.
             await ready.wait()
             raise
+        # Keep the physical ADC running through speech playback. Each turn gets
+        # a fresh strict subscriber and never consumes the monitor's queued echo.
+        await asyncio.wait([dialog])
 
     async def _monitor(self):
         while self.mod.cfg.get("wake_enabled"):
