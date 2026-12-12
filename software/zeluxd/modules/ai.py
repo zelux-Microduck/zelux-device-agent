@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import http.client
 import importlib.util
 import json
 import logging
 import os
 import re
 import shutil
+import ssl
 import sys
 import tempfile
 import threading
@@ -599,11 +601,26 @@ class SkillManager:
 
 
 # ================================================================ LLM 客户端
+class TemporaryModelError(ZeluxError):
+    """The selected endpoint failed temporarily, before or during streaming."""
+
+
+class _NoLocalRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _open_local(request, *, timeout):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoLocalRedirect)
+    return opener.open(request, timeout=timeout)
+
+
 class LLMClient:
     """OpenAI 兼容 /chat/completions。有 httpx 用 httpx，没有用 urllib（跑在线程里）。"""
 
-    def __init__(self, mod: "Module") -> None:
+    def __init__(self, mod: "Module", *, local_only: bool = False) -> None:
         self.mod = mod
+        self.local_only = local_only
         self.log = mod.log
         self._requests = threading.BoundedSemaphore(2)
 
@@ -611,8 +628,9 @@ class LLMClient:
     @property
     def cfg(self) -> dict:
         cfg = self.mod.cfg
-        if cfg.get("model_mode") == "local":
-            return {**cfg, "base_url": voice_settings.LOCAL_URL, "model": cfg["local_model"], "api_key": ""}
+        if self.local_only or cfg.get("model_mode") == "local":
+            return {"model_mode": "local", "base_url": voice_settings.LOCAL_URL, "model": cfg["local_model"],
+                    "temperature": cfg.get("temperature", 0.6), "max_tokens": cfg.get("max_tokens")}
         return cfg
 
     def _url(self, path: str = "/chat/completions") -> str:
@@ -656,6 +674,10 @@ class LLMClient:
         return f"AI 服务返回 HTTP {status}"
 
     # ---------- 流式 ----------
+    def _http_error(self, status: int) -> ZeluxError:
+        error = TemporaryModelError if status in (408, 500, 502, 503, 504) else ZeluxError
+        return error(self._human_error(status, ""), "failed")
+
     async def stream(self, messages: list[dict], on_delta: Callable[[str], Any] | None = None,
                      timeout: float = 40.0, model: str | None = None,
                      max_tokens: int | None = None) -> dict:
@@ -664,50 +686,59 @@ class LLMClient:
         body = self._body(messages, True, model=model, max_tokens=max_tokens)
         text, first_ms = "", None
 
-        async def feed(delta: str) -> None:
+        async def feed(line: str) -> bool:
             nonlocal text, first_ms
-            if first_ms is None:
-                first_ms = _ms(t0)
-            text += delta
-            if on_delta:
-                try:
+            delta, finish_reason = _sse_chunk(line)
+            if delta:
+                if first_ms is None:
+                    first_ms = _ms(t0)
+                text += delta
+                if on_delta:
                     res = on_delta(delta)
                     if asyncio.iscoroutine(res):
                         await res
-                except Exception:
-                    pass
+            if finish_reason in ("length", "content_filter"):
+                raise ZeluxError("模型提前停止了本轮回复", "failed")
+            return bool(finish_reason)
 
+        done = False
         if httpx is not None:
             try:
-                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=6.0)) as client:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=6.0),
+                                             trust_env=self.cfg.get("model_mode") != "local") as client:
                     async with client.stream("POST", self._url(), json=body,
                                              headers=self._headers()) as resp:
-                        if resp.status_code >= 400:
-                            raw = (await resp.aread()).decode("utf-8", "replace")
-                            raise ZeluxError(self._human_error(resp.status_code, raw), "failed")
+                        if resp.status_code >= 300:
+                            raise self._http_error(resp.status_code)
                         async for line in resp.aiter_lines():
                             if self.mod._stop_flag.is_set():
+                                raise asyncio.CancelledError
+                            if await feed(line):
+                                done = True
                                 break
-                            delta = _sse_delta(line)
-                            if delta:
-                                await feed(delta)
-            except ZeluxError:
-                raise
-            except Exception as exc:
-                raise ZeluxError(_net_reason(exc), "failed")
+            except httpx.HTTPError as exc:
+                raise _stream_network_error(exc) from exc
+            except httpx.InvalidURL as exc:
+                raise ZeluxError("模型接口地址无效", "failed") from exc
         else:
-            await self._stream_urllib(body, timeout, feed)
+            done = await self._stream_urllib(body, timeout, feed)
 
+        if not done:
+            raise TemporaryModelError("模型回复的连接提前结束", "failed")
         if not text.strip():
             raise ZeluxError("模型这轮什么都没说，再问一次试试", "failed")
-        return {"text": text, "first_ms": first_ms or _ms(t0), "ms": _ms(t0)}
+        return {"text": text, "first_ms": first_ms, "ms": _ms(t0)}
 
-    async def _stream_urllib(self, body: dict, timeout: float, feed: Callable) -> None:
+    async def _stream_urllib(self, body: dict, timeout: float, feed: Callable) -> bool:
         loop = asyncio.get_running_loop()
         q = asyncio.Queue(maxsize=12)
         cancelled = threading.Event()
-        request = urllib.request.Request(self._url(), data=json.dumps(body).encode(),
-                                         headers=self._headers(), method="POST")
+        try:
+            request = urllib.request.Request(self._url(), data=json.dumps(body).encode(),
+                                             headers=self._headers(), method="POST")
+        except ValueError as exc:
+            raise ZeluxError("模型接口地址无效", "failed") from exc
+        open_request = _open_local if self.cfg.get("model_mode") == "local" else urllib.request.urlopen
         if not self._requests.acquire(blocking=False):
             raise ZeluxError("上一次网络请求仍在结束，请稍后再试", "busy")
 
@@ -730,18 +761,16 @@ class LLMClient:
 
         def worker():
             try:
-                with urllib.request.urlopen(request, timeout=timeout) as response:
+                with open_request(request, timeout=timeout) as response:
                     for raw in response:
                         if cancelled.is_set():
                             return
-                        delta = _sse_delta(raw.decode("utf-8", "replace").strip())
-                        if delta:
-                            send("delta", delta)
+                        send("line", raw.decode("utf-8", "replace").strip())
             except urllib.error.HTTPError as exc:
-                send("error", ZeluxError(self._human_error(exc.code, ""), "failed"))
+                send("error", self._http_error(exc.code))
                 exc.close()
             except Exception as exc:
-                send("error", ZeluxError(_net_reason(exc), "failed"))
+                send("error", _stream_network_error(exc))
             finally:
                 send("end")
                 self._requests.release()
@@ -750,12 +779,15 @@ class LLMClient:
         try:
             while True:
                 kind, payload = await q.get()
-                if kind == "delta":
-                    await feed(payload)
+                if kind == "line":
+                    if self.mod._stop_flag.is_set():
+                        raise asyncio.CancelledError
+                    if await feed(payload):
+                        return True
                 elif kind == "error":
                     raise payload
                 else:
-                    return
+                    return False
         finally:
             cancelled.set()
 
@@ -793,17 +825,42 @@ class LLMClient:
             raise ZeluxError("AI 返回的不是 JSON，检查 base_url 是不是指向 /chat/completions", "failed")
 
 
-def _sse_delta(line: str) -> str:
+def _sse_chunk(line: str) -> tuple[str, str | None]:
     if not line.startswith("data:"):
-        return ""
+        if line.lstrip().startswith(("<", "{")):
+            raise ZeluxError("模型接口未返回聊天事件流，请检查接口地址", "failed")
+        return "", None
     payload = line[5:].strip()
     if not payload or payload == "[DONE]":
-        return ""
+        return "", "stop" if payload == "[DONE]" else None
     try:
         obj = json.loads(payload)
-        return obj["choices"][0].get("delta", {}).get("content") or ""
-    except Exception:
-        return ""
+        error = obj.get("error")
+        if error:
+            if isinstance(error, dict) and error.get("code") in ("server_error", "service_unavailable"):
+                raise TemporaryModelError("模型服务暂不可用", "failed")
+            raise ZeluxError("模型接口返回了错误事件", "failed")
+        if not obj.get("choices"):  # usage / keepalive
+            return "", None
+        choice = obj["choices"][0]
+        delta = (choice.get("delta") or {}).get("content") or ""
+        if not isinstance(delta, str):
+            raise ValueError("expected a text delta")
+        return delta, choice.get("finish_reason")
+    except (ValueError, TypeError, AttributeError, KeyError, IndexError) as exc:
+        raise ZeluxError("模型回复的事件格式无效", "failed") from exc
+
+
+def _stream_network_error(exc: Exception) -> ZeluxError:
+    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    temporary = isinstance(cause, (OSError, http.client.IncompleteRead))
+    if httpx is not None and isinstance(exc, httpx.HTTPError):
+        temporary = isinstance(exc, (httpx.NetworkError, httpx.TimeoutException, httpx.RemoteProtocolError))
+    while isinstance(cause, BaseException):
+        if isinstance(cause, ssl.SSLError):
+            return ZeluxError("模型接口 TLS 验证失败，请检查证书和地址", "failed")
+        cause = cause.__cause__ or cause.__context__
+    return (TemporaryModelError if temporary else ZeluxError)(_net_reason(exc), "failed")
 
 
 def _net_reason(exc: Exception) -> str:
@@ -899,6 +956,7 @@ class Module(BaseModule):
         disabled = set(self.cfg.get("disabled_skills") or [])
         self.registry = SkillManager(self, Path(self.config.skills_dir), disabled)
         self.llm = LLMClient(self)
+        self._local_llm = LLMClient(self, local_only=True)
         self.pipeline = Pipeline(self)
 
     # ---------------- 生命周期 ----------------
@@ -1475,9 +1533,10 @@ class Module(BaseModule):
             async with self._turn_lock:
                 history = self._history.setdefault(conversation, [])
                 reply = await self._handle_text(text, source, t0, asr_ms, history)
-                history.extend([{"role": "user", "content": text[:500]},
-                                {"role": "assistant", "content": reply["speech"][:500]}])
-                del history[:-12]
+                if not reply.get("interrupted"):
+                    history.extend([{"role": "user", "content": text[:500]},
+                                    {"role": "assistant", "content": reply["speech"][:500]}])
+                    del history[:-12]
                 if len(self._history) > 32:
                     self._history.pop(next(iter(self._history)))
                 return reply
@@ -1655,6 +1714,37 @@ class Module(BaseModule):
                 return "现在没网，这个要联网才能查"
         return ""
 
+    async def _stream_chat(self, messages, on_delta, received, route):
+        """Only switch endpoints before the first delta. Speech may already have drained the sentence buffer."""
+        cfg = self.cfg
+        cloud = cfg["model_mode"] == "cloud"
+        started = _now()
+        try:
+            out = await self.llm.stream(messages, on_delta=on_delta)
+        except ZeluxError as exc:
+            if cloud and self.cfg is cfg:
+                self._cloud_verified = False
+            if (not isinstance(exc, TemporaryModelError) or received or not cloud
+                    or cfg.get("cloud_fallback_local") is not True or self.cfg is not cfg):
+                raise
+            models = await asyncio.to_thread(_probe_local_models)
+            if self._stop_flag.is_set():
+                raise asyncio.CancelledError
+            if self.cfg is not cfg:
+                raise
+            self._local_models = models
+            if cfg["local_model"] not in models:
+                raise ZeluxError(f"{exc.message}；主控本地模型尚未就绪", "failed") from exc
+        else:
+            if cloud and self.cfg is cfg:
+                self._cloud_verified = True
+            return out
+
+        route.update(model_route="local_fallback", model=cfg["local_model"])
+        elapsed = _ms(started)
+        out = await self._local_llm.stream(messages, on_delta=on_delta, model=cfg["local_model"])
+        return {**out, "first_ms": elapsed + out["first_ms"], "ms": elapsed + out["ms"]}
+
     async def _turn_llm(self, text: str, t0: float, asr_ms: int,
                         turn: int, source: str, history) -> dict:
         system = self._system_prompt()
@@ -1665,12 +1755,21 @@ class Module(BaseModule):
         speak_head = True
         spoken: list[str] = []
         first_speech_ms: int | None = None
-        routed = False
+        cfg = self.cfg
+        cloud = cfg["model_mode"] == "cloud"
+        route = {"turn": turn, "model_route": cfg["model_mode"],
+                 "model": cfg["model"] if cloud else cfg["local_model"]}
+        received: list[str] = []
+        model_start = _now()
+        first_delta_ms = 0
 
         async def on_delta(delta: str) -> None:
-            nonlocal buf, head_decided, speak_head, first_speech_ms
+            nonlocal buf, head_decided, speak_head, first_speech_ms, first_delta_ms
+            if not received:
+                first_delta_ms = _ms(model_start)
+            received.append(delta)
             buf += delta
-            self.emit("ai.delta", {"text": delta, "turn": turn})
+            self.emit("ai.delta", {"text": delta, **route})
             if not head_decided:
                 if len(buf.strip()) < 4:
                     return
@@ -1685,18 +1784,24 @@ class Module(BaseModule):
                 if not piece:
                     break
                 buf = rest
-                res = await self.pipeline.say(piece)
+                await self.pipeline.say(piece)
                 if first_speech_ms is None:
                     first_speech_ms = _ms(t0)
                 spoken.append(piece)
 
         try:
-            out = await self.llm.stream(messages, on_delta=on_delta)
-            if self.cfg["model_mode"] == "cloud":
-                self._cloud_verified = True
+            out = await self._stream_chat(messages, on_delta, received, route)
         except ZeluxError as exc:
-            if self.cfg["model_mode"] == "cloud":
-                self._cloud_verified = False
+            if received:
+                partial = "".join(received)
+                bd = {"asr": int(asr_ms), "skill": 0, "llm_first": first_delta_ms,
+                      "tts_first": first_speech_ms or 0, "total": _ms(t0), "budget": BUDGET_MS}
+                self._finish_turn(bd, partial, source="llm", turn=turn, detail="回复中断")
+                info = {**route, "source": "llm", "interrupted": True}
+                self.emit("ai.reply", {"text": partial, **info})
+                return {"ok": True, "speech": partial, "latency": bd, **info}
+            if route["model_route"] == "local_fallback":
+                exc = ZeluxError(f"云端暂不可用，主控本地模型也未能回答：{exc.message}", exc.code)
             # 没 key / 没网：也读出来，别让用户对着鸭子等一个不存在的回答
             try:
                 await self.pipeline.say(exc.message)
@@ -1706,7 +1811,7 @@ class Module(BaseModule):
                   "tts_first": 0, "total": _ms(t0), "budget": BUDGET_MS}
             self._finish_turn(bd, exc.message, source="error", turn=turn, detail="LLM 不可用")
             self.emit("ai.error", {"error": exc.message})
-            raise
+            raise exc
 
         reply = out["text"].strip()
         if _looks_json(reply):
@@ -1719,16 +1824,15 @@ class Module(BaseModule):
                     result = await self._run_skill(skill, text, args)
                     speech = str(result.get("speech") or "").strip()
                     if speech:
-                        routed = True
                         started = await self.pipeline.say(speech)
                         bd = {"asr": int(asr_ms), "skill": _ms(t0), "llm_first": out["first_ms"],
                               "tts_first": _ms(t0), "total": _ms(t0), "budget": BUDGET_MS}
                         self._finish_turn(bd, speech, source=f"skill:{skill.id}", turn=turn,
                                           detail="大模型挑了个技能", engine=started.get("engine"))
-                        self.emit("ai.reply", {"text": speech, "source": "skill",
+                        self.emit("ai.reply", {"text": speech, "source": "skill", **route,
                                                "skill": skill.id, "data": result.get("data")})
                         return {"ok": True, "speech": speech, "source": "skill",
-                                "skill": skill.id, "latency": bd}
+                                "skill": skill.id, "latency": bd, **route}
 
         if speak_head:
             rest = buf.strip()
@@ -1754,9 +1858,9 @@ class Module(BaseModule):
               "llm_done": out["ms"]}
         self._finish_turn(bd, spoken_text, source="llm", turn=turn,
                           detail=f"大模型首字 {out['first_ms']} ms")
-        self.emit("ai.reply", {"text": spoken_text, "source": "llm"})
+        self.emit("ai.reply", {"text": spoken_text, "source": "llm", **route})
         return {"ok": True, "speech": spoken_text, "source": "llm", "latency": bd,
-                "model": self.state()["ai"]["model"]}
+                **route}
 
     def _system_prompt(self) -> str:
         """技能清单只给 id + 名字 + 一句话 + 参数名：prompt 越短首字越快。"""
@@ -1831,6 +1935,7 @@ def _defaults() -> dict:
         "temperature": 0.6,
         "max_tokens": 320,
         "model_mode": "cloud", "local_model": "local", "voice_id": "local-huayan",
+        "cloud_fallback_local": False,
         "voice_style": "normal", "wake_enabled": False, "wake_keyword": "小鸭小鸭",
         "vision_model": "",
         "system_prompt": DEFAULT_SYSTEM,
@@ -1843,10 +1948,10 @@ def _defaults() -> dict:
 
 def _probe_local_models():
     try:
-        with urllib.request.urlopen(voice_settings.LOCAL_URL + "/models", timeout=2) as response:
+        with _open_local(voice_settings.LOCAL_URL + "/models", timeout=2) as response:
             models = json.loads(response.read(65536)).get("data", [])
         return [item["id"] for item in models if isinstance(item, dict) and isinstance(item.get("id"), str)]
-    except (OSError, ValueError, AttributeError):
+    except (OSError, http.client.HTTPException, ValueError, TypeError, AttributeError):
         return []
 
 

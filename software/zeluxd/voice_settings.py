@@ -84,6 +84,10 @@ def voice_patch(cfg, args):
         if not isinstance(model, str) or not 1 <= len(model.strip()) <= 160:
             raise ZeluxError("本地模型名称无效", "invalid")
         patch["local_model"] = model.strip()
+    if "cloud_fallback_local" in args:
+        if not isinstance(args["cloud_fallback_local"], bool):
+            raise ZeluxError("本地回退开关无效", "invalid")
+        patch["cloud_fallback_local"] = args["cloud_fallback_local"]
     if "wake_enabled" in args:
         if not isinstance(args["wake_enabled"], bool):
             raise ZeluxError("唤醒开关无效", "invalid")
@@ -111,6 +115,7 @@ def voice_patch(cfg, args):
 def public_options(cfg):
     return {
         "model_mode": cfg.get("model_mode", "cloud"), "local_model": cfg.get("local_model", "local"),
+        "cloud_fallback_local": cfg.get("cloud_fallback_local") is True,
         "voices": [{"id": k, "name": v} for k, v in VOICES.items()],
         "voice_id": cfg.get("voice_id", "local-huayan"), "voice_styles": list(STYLES),
         "voice_style": cfg.get("voice_style", "normal"), "wake_keyword": cfg.get("wake_keyword", "小鸭小鸭"),
