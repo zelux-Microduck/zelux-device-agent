@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import wave
 
 from zeluxd.errors import ZeluxError
@@ -137,6 +138,66 @@ class HostAudioTests(unittest.IsolatedAsyncioTestCase):
             self.incoming.put(struct.pack("<hh", 1000, 6000) * 960)
             self.assertEqual(await sub.read(), struct.pack("<h", 1000) * 320)
         self.assertEqual(len(self.devices), 2)
+
+    async def test_zero_selected_channel_reopens_once_and_marks_capture_gap(self):
+        # Left stays live; only the selected right channel has gone digitally silent.
+        dead = struct.pack("<hh", 1000, 0) * 960
+        quiet = struct.pack("<hh", -1000, 1) * 960
+        original = self.audio._factory
+        def open_device(route, direction):
+            self.assertTrue(all(dev.closed for dev in self.devices))
+            return original(route, direction)
+        self.audio._factory = open_device
+        with patch("zeluxd.host_audio_stream._ZERO_STREAM_SECONDS", .06):
+            async with self.audio.capture(strict=False) as wake, self.audio.capture() as strict:
+                for seq, frame in enumerate((dead, dead, quiet, dead, dead)):
+                    self.incoming.put(frame)
+                    self.assertEqual((await wake.read_frame())[0], seq)
+                self.assertEqual(len(self.devices), 1)
+                self.incoming.put(dead)
+                async with asyncio.timeout(1):
+                    while self.audio.status()["capture_available"]:
+                        await asyncio.sleep(.001)
+                    with self.assertRaises(ZeluxError) as interrupted:
+                        await strict.read()
+                self.assertEqual(interrupted.exception.code, "silent_stream")
+                self.incoming.put(quiet)
+                self.assertEqual(await asyncio.wait_for(wake.read_frame(), 1),
+                                 (6, struct.pack("<h", 1) * 320))
+                self.assertTrue(self.audio.status()["capture_available"])
+                self.assertEqual(len(self.devices), 2)
+                self.assertFalse(self.devices[-1].closed)
+        self.assertTrue(all(dev.closed for dev in self.devices))
+
+    async def test_antiphase_stereo_and_one_live_mic_are_not_a_dead_mix(self):
+        self.channel = "mix"
+        with patch("zeluxd.host_audio_stream._ZERO_STREAM_SECONDS", .02):
+            async with self.audio.capture(mode="native") as native:
+                for left, right in ((-400, 400), (0, -1), (1, 0)):
+                    frame = struct.pack("<hh", left, right) * 960
+                    self.incoming.put(frame)
+                    self.assertEqual(await asyncio.wait_for(native.read(), 1), frame)
+                self.assertEqual(len(self.devices), 1)
+
+    async def test_failed_reopen_releases_observers_and_allows_a_fresh_subscription(self):
+        original = self.audio._factory
+        def open_device(route, direction):
+            if self.devices:
+                self.assertTrue(self.devices[-1].closed)
+                raise ZeluxError("模拟设备断开", "hardware")
+            return original(route, direction)
+        self.audio._factory = open_device
+        with patch("zeluxd.host_audio_stream._ZERO_STREAM_SECONDS", .02):
+            async with self.audio.capture(strict=False) as observer:
+                self.incoming.put(bytes(3840))
+                with self.assertRaisesRegex(ZeluxError, "模拟设备断开"):
+                    await asyncio.wait_for(observer.read(), 1)
+                self.assertFalse(self.audio.status()["capture_available"])
+        self.audio._factory = original
+        async with self.audio.capture() as sub:
+            self.incoming.put(struct.pack("<hh", 0, 1) * 960)
+            self.assertEqual(await asyncio.wait_for(sub.read(), 1), struct.pack("<h", 1) * 320)
+        self.assertTrue(self.audio.status()["capture_available"])
 
     async def test_isolated_bounded_backpressure_and_recovery(self):
         strict = Subscription("mono", True, limit=2)

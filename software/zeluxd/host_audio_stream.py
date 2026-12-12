@@ -4,12 +4,24 @@ from __future__ import annotations
 import asyncio
 from array import array
 from collections import deque
+import logging
 import threading
 import time
 import uuid
 
 from .errors import ZeluxError
 from .host_audio_pcm import Converter, encoded, samples
+
+_ZERO_STREAM_SECONDS = 20
+log = logging.getLogger(__name__)
+
+
+def _input_is_zero(data, route):
+    # Inspect native S16 samples, before mixing or decimation can cancel a signal.
+    if route.channels == 2 and route.channel != "mix":
+        channel_index = 0 if route.channel == "left" else 1
+        return not any(memoryview(data).cast("h")[channel_index::2])
+    return not any(data)
 
 
 class Subscription:
@@ -117,10 +129,38 @@ class Capture:
             route = self.route
             converter = Converter(route.rate, route.channels, 16000, 1, route.channel)
             seq = 0
+            zero_frames = 0
+            recovering = False
             clock = time.monotonic()
-            hardware_clocked = getattr(raw, "hardware_clocked", False)
             while not self.stopping.is_set():
                 data = raw.read(route.rate // 50, self.stopping.is_set)
+                if _input_is_zero(data, route):
+                    zero_frames += len(data) // (2 * route.channels)
+                else:
+                    zero_frames = 0
+                    if recovering:
+                        recovering = False
+                        self.report("capture", None)
+                        log.info("Microphone signal recovered on %s (%s)", route.device, route.channel)
+                if zero_frames >= route.rate * _ZERO_STREAM_SECONDS:
+                    error = ZeluxError("麦克风持续返回全零采样，正在重新打开录音设备", "silent_stream")
+                    with self.lock:
+                        for sub in self.subscribers:
+                            if sub.strict:
+                                sub.fail(error)
+                    self.report("capture", error)
+                    log.warning("Reopening silent microphone on %s (%s)", route.device, route.channel)
+                    raw.close()
+                    raw = None
+                    if self.stopping.is_set():
+                        break
+                    raw = self.factory(route, "capture")
+                    converter = Converter(route.rate, route.channels, 16000, 1, route.channel)
+                    zero_frames = 0
+                    recovering = True
+                    seq += 1  # wake and other observers see a discontinuity
+                    clock = time.monotonic()
+                    continue
                 with self.lock:
                     listeners = tuple(self.subscribers)
                 mono = converter.convert(data)
@@ -129,7 +169,7 @@ class Capture:
                 seq += 1
                 # On a real hardware PCM, readi/wait already follows the
                 # ADC clock. Always drain queued hardware periods immediately.
-                if hardware_clocked:
+                if getattr(raw, "hardware_clocked", False):
                     continue
                 # Virtual PCMs can return immediately forever. Allow a buffer
                 # of catch-up while bounding the long-term production rate.
@@ -141,6 +181,7 @@ class Capture:
                     self.stopping.wait(ahead)
         except Exception as error:
             if not self.stopping.is_set():
+                log.warning("Microphone capture failed on %s: %s", self.route.device, error)
                 self.report("capture", error)
                 self.stop(error)
             self.loop.call_soon_threadsafe(complete, self.ready, error)

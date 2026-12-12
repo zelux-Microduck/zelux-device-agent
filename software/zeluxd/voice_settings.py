@@ -8,6 +8,7 @@ from .errors import ZeluxError
 LOCAL_URL = "http://127.0.0.1:18080/v1"
 VOICES = {
     "local-huayan": "本地花颜",
+    "local-duck": "本地鸭子",
     "edge-xiaoxiao": "zh-CN-XiaoxiaoNeural",
     "edge-xiaoyi": "zh-CN-XiaoyiNeural",
     "edge-yunxi": "zh-CN-YunxiNeural",
@@ -87,6 +88,10 @@ def voice_patch(cfg, args):
         if not isinstance(args["wake_enabled"], bool):
             raise ZeluxError("唤醒开关无效", "invalid")
         patch["wake_enabled"] = args["wake_enabled"]
+    if "adaptive_speech_threshold" in args:
+        if not isinstance(args["adaptive_speech_threshold"], bool):
+            raise ZeluxError("自适应收音开关无效", "invalid")
+        patch["adaptive_speech_threshold"] = args["adaptive_speech_threshold"]
     if "wake_keyword" in args:
         label = args["wake_keyword"]
         if not isinstance(label, str) or not 2 <= len(label.strip()) <= 30 or not label.strip().isalnum():
@@ -109,6 +114,8 @@ def public_options(cfg):
         "voices": [{"id": k, "name": v} for k, v in VOICES.items()],
         "voice_id": cfg.get("voice_id", "local-huayan"), "voice_styles": list(STYLES),
         "voice_style": cfg.get("voice_style", "normal"), "wake_keyword": cfg.get("wake_keyword", "小鸭小鸭"),
-        "wake_enabled": bool(cfg.get("wake_enabled")), "cloud_preset": cfg.get("cloud_preset", ""),
+        "wake_enabled": bool(cfg.get("wake_enabled")),
+        "adaptive_speech_threshold": cfg.get("adaptive_speech_threshold") is True,
+        "cloud_preset": cfg.get("cloud_preset", ""),
         "cloud_presets": [{"id": k, "name": v.get("name") or k} for k, v in cfg.get("cloud_presets", {}).items()],
     }

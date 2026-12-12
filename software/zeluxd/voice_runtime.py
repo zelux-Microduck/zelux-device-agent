@@ -16,6 +16,11 @@ from .audio_playback import _reap, render, speak_espeak
 from .errors import ZeluxError
 from .voice_settings import VOICES
 
+# Raise pitch by 1.45x, compensate the tempo, then colour the Huayan voice.
+_DUCK_FILTER = ("aresample=22050,asetrate=22050*1.45,atempo=1/1.45,aresample=22050,"
+                "volume=-6dB,equalizer=f=2600:t=q:w=1.2:g=8,"
+                "equalizer=f=350:t=q:w=1:g=-6,equalizer=f=5000:t=q:w=1.5:g=4")
+
 
 class VoiceRuntime:
     def __init__(self, mod):
@@ -57,8 +62,14 @@ class VoiceRuntime:
         if tts != "resident" and voice.startswith("edge-") and self._edge:
             tts = "edge"
         tts = tts or ("espeak" if self._espeak else "text")
+        tts_reason = self.failures.get("tts", "")
+        if voice == "local-duck":
+            if tts not in ("piper", "sherpa", "resident"):
+                tts, tts_reason = "text", "本地鸭子音色需要安装华妍离线语音包"
+            elif not shutil.which("ffmpeg"):
+                tts, tts_reason = "text", "本地鸭子音色需要 ffmpeg"
         return {"asr": {"mode": asr, "why": self.failures.get("asr") or ("缺少本地识别模型或云端识别配置" if asr == "none" else "")},
-                "tts": {"mode": tts, "why": self.failures.get("tts", "")},
+                "tts": {"mode": tts, "why": tts_reason},
                 "wake": {"mode": self.probe.get("wake", "ptt"), "why": self.failures.get("wake", ""),
                          "label": self.mod.cfg.get("wake_keyword", "小鸭小鸭")}}
 
@@ -270,6 +281,8 @@ class VoiceRuntime:
 
     async def speak(self, audio, text, mode, voice, on_started):
         if mode == "text":
+            if voice == "local-duck":
+                raise ZeluxError(self.capabilities(voice)["tts"]["why"] or "本地鸭子音色不可用", "unavailable")
             return "text"
         if audio is None:
             raise ZeluxError("主控音频服务不可用", "unavailable")
@@ -281,7 +294,7 @@ class VoiceRuntime:
             path = Path(tmp) / "answer.wav"
             if mode in ("sherpa", "resident"):
                 await self.request("tts", external=mode == "resident", text=text,
-                                   output=str(path), voice=voice)
+                                   output=str(path), voice="local-huayan" if voice == "local-duck" else voice)
             elif mode == "piper":
                 await self._piper(text, path)
             elif mode == "edge":
@@ -303,6 +316,11 @@ class VoiceRuntime:
                     if fallback == "text":
                         raise ZeluxError("在线音色不可用，本机没有安装离线合成", "unavailable") from None
                     return await self.speak(audio, text, fallback, "local-huayan", on_started)
+            if voice == "local-duck":
+                colored = Path(tmp) / "duck.wav"
+                await render(["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-af", _DUCK_FILTER,
+                              "-c:a", "pcm_s16le", str(colored)])
+                path = colored
             wav = path.read_bytes()
             await audio.play_wav(wav, kind="speech", on_started=lambda: on_started(mode))
             return mode

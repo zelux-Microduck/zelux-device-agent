@@ -3,9 +3,11 @@ import asyncio
 from contextlib import asynccontextmanager
 import io
 import json
+import math
 import struct
 from pathlib import Path
 import queue
+import shutil
 import tempfile
 from time import perf_counter
 import unittest
@@ -16,7 +18,7 @@ from zeluxd import audio_playback
 from zeluxd.errors import ZeluxError
 from zeluxd.host_audio import HostAudio
 from zeluxd.tests.test_host_audio import Device
-from zeluxd.voice_capture import ac_rms
+from zeluxd.voice_capture import _speech_threshold, ac_rms
 from zeluxd.tests.test_skills import FakeLLM, REAL_SKILLS, make_module
 
 
@@ -136,6 +138,105 @@ class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(self.pipe.capture.task, return_exceptions=True)
         self.pipe.runtime.recognize.assert_not_awaited()
         self.assertFalse(self.audio.dialog)
+
+    async def test_wake_measures_ambient_before_keyword_for_near_and_far_questions(self):
+        self.assertEqual(_speech_threshold([130] * 19), 220)  # cold start
+        self.assertEqual(_speech_threshold([0] * 40), 220)   # absent signal
+        self.assertEqual(_speech_threshold([6000] * 40), 1500)
+        def frame(rms):
+            return struct.pack("<hh", 2000-rms, 2000+rms) * 160
+        capture = self.pipe.capture
+        source = self.audio.capture
+        batches = asyncio.Queue()
+        class WakeFrames:
+            async def read_frame(self):
+                return await batches.get()
+        @asynccontextmanager
+        async def with_monitor(*, mode, strict):
+            if strict:
+                async with source(mode=mode, strict=True) as sub:
+                    yield sub
+            else:
+                yield WakeFrames()
+        self.audio.capture = with_monitor
+        self.pipe.runtime.probe["wake"] = "sherpa-kws"
+        keyword = frame(1000) * 4
+        self.pipe.runtime.wake = AsyncMock(side_effect=lambda pcm, *_: pcm == keyword)
+        self.pipe.runtime.recognize.return_value = "再见"
+        self.assertFalse(self.mod.public_cfg()["adaptive_speech_threshold"])
+        with self.assertRaises(ZeluxError):
+            await self.mod.cmd("config", {"adaptive_speech_threshold": "on"})
+        saved = await self.mod.cmd("config", {"adaptive_speech_threshold": True})
+        self.assertTrue(saved["adaptive_speech_threshold"])
+        reloaded, _, _ = make_module(self.root, REAL_SKILLS)
+        self.assertTrue(reloaded.public_cfg()["adaptive_speech_threshold"])
+        self.mod.cfg["wake_enabled"] = True
+        capture.configure()
+        for adaptive, ambient, speech in ((True, 60, 160), (True, 60, 900),
+                                          (True, 300, 535), (True, 300, 900), (False, 60, 300)):
+            with self.subTest(ambient=ambient, speech=speech):
+                if not adaptive:
+                    await self.mod.cmd("config", {"adaptive_speech_threshold": False})
+                quiet, word = frame(ambient), frame(speech)
+                self.audio.opened.clear()
+                for i in range(32):
+                    batches.put_nowait((i, quiet * 4 if i < 22 else frame(1300) * 4))
+                batches.put_nowait((32, keyword))
+                await asyncio.wait_for(self.audio.opened.wait(), 2)
+                dialog = capture.task
+                if not adaptive:
+                    self.assertEqual(capture._wake_threshold, 220)
+                # The cue is unavailable on this fake host; wait for the wake
+                # handoff so the first frames are on the listening timeline.
+                async with asyncio.timeout(1):
+                    while capture.phase == "wake_feedback":
+                        await asyncio.sleep(.001)
+                for chunk in [quiet] * 16 + [word] * 6 + [quiet] * 28:
+                    self.audio.audio.put_nowait(chunk)
+                await asyncio.wait_for(dialog, 2)
+                self.pipe.runtime.recognize.assert_awaited_with(quiet * 12 + word * 6 + quiet * 28, "sherpa")
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "voice colour requires ffmpeg")
+    async def test_duck_voice_reuses_huayan_changes_pitch_and_plays_one_wav(self):
+        original = io.BytesIO()
+        with wave.open(original, "wb") as wavefile:
+            wavefile.setparams((1, 2, 22050, 0, "NONE", ""))
+            wavefile.writeframes(b"".join(struct.pack("<h", round(6000 * math.sin(2*math.pi*440*i/22050)))
+                                          for i in range(22050)))
+        async def synth(op, *, output, voice, **kwargs):
+            self.assertEqual((op, voice), ("tts", "local-huayan"))
+            Path(output).write_bytes(original.getvalue())
+        runtime = self.pipe.runtime
+        runtime.request = AsyncMock(side_effect=synth)
+        await self.mod.cmd("config", {"voice_id": "local-duck"})
+        self.assertIn("local-duck", [v["id"] for v in self.mod.public_cfg()["voices"]])
+        self.mod.config.mode = "linux"
+        preview = await self.mod.cmd("voice_preview", {"voice_id": "local-duck"})
+        self.assertEqual((preview["engine"], preview["requested_voice"]), ("resident", "local-duck"))
+        self.assertEqual(len(self.audio.wav), 1)
+        with wave.open(io.BytesIO(self.audio.wav[0])) as duck:
+            rate, frames = duck.getframerate(), duck.getnframes()
+            self.assertAlmostEqual(frames/rate, 1, delta=.07)
+            samples = [v for v, in struct.iter_unpack("<h", duck.readframes(frames))]
+            middle = samples[rate//5:rate*4//5]
+            crossings = sum(a <= 0 < b for a, b in zip(middle, middle[1:]))
+            self.assertAlmostEqual(crossings*rate/len(middle), 440*1.45, delta=6)
+        await self.mod.cmd("say", {"text": "你好"})
+        self.assertEqual(self.audio.wav[1], self.audio.wav[0])
+        await self.mod.cmd("voice_preview", {"voice_id": "local-huayan"})
+        self.assertEqual(self.audio.wav[-1], original.getvalue())
+
+    async def test_duck_voice_requires_local_synthesis_and_file_renderer(self):
+        runtime = self.pipe.runtime
+        self.mod.config.mode = "linux"
+        with patch("zeluxd.voice_runtime.shutil.which", return_value=None):
+            with self.assertRaisesRegex(ZeluxError, "ffmpeg"):
+                await self.mod.cmd("voice_preview", {"voice_id": "local-duck"})
+        runtime.probe.pop("tts")
+        runtime._espeak = True
+        with self.assertRaisesRegex(ZeluxError, "华妍"):
+            await self.mod.cmd("voice_preview", {"voice_id": "local-duck"})
+        self.assertEqual(self.audio.wav, [])
 
     async def test_wake_with_no_question_waits_seven_seconds_and_skips_recognition(self):
         tail, quiet = struct.pack("<hh", 1000, 3000) * 160, bytes(640)

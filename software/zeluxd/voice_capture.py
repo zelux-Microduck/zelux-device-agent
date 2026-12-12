@@ -24,6 +24,7 @@ def _wake_tone():
 
 _WAKE_TONE = _wake_tone()
 _CUE_TIMEOUT = 1.0
+_DEFAULT_SPEECH_RMS = 220
 
 
 class _CueNotch:
@@ -57,6 +58,18 @@ def ac_rms(frame):
     return math.sqrt(variance_numerator) / count
 
 
+def _speech_threshold(background):
+    # KWS batches are 80 ms. Exclude the last ~1 s (the wake word), then use
+    # the lower quartile so an isolated voice or click cannot set the floor.
+    ambient = sorted(list(background)[:-12])
+    if len(ambient) < 8:
+        return _DEFAULT_SPEECH_RMS
+    noise = ambient[len(ambient) // 4]
+    if noise == 0:
+        return _DEFAULT_SPEECH_RMS
+    return min(1500, max(110, noise * 1.6))
+
+
 class VoiceCapture:
     def __init__(self, pipe):
         self.pipe = pipe
@@ -72,6 +85,7 @@ class VoiceCapture:
         self.ended = deque(maxlen=96)
         self.last_error = ""
         self._reset_wake = True
+        self._wake_threshold = _DEFAULT_SPEECH_RMS
 
     @property
     def audio(self):
@@ -226,7 +240,7 @@ class VoiceCapture:
                 if not automatic:
                     buf.extend(frame)
                     continue
-                active = ac_rms(frame) >= 220
+                active = ac_rms(frame) >= self._wake_threshold
                 if during_cue:
                     overlap = overlap + len(frame) if active else 0
                 if wake_prefix is not None and past_cue and overlap >= 1920:
@@ -358,28 +372,38 @@ class VoiceCapture:
                     continue
                 async with self.audio.capture(mode="mono", strict=False) as sub:
                     self._monitoring = asyncio.current_task()
+                    background = deque(maxlen=40)
                     last = None
                     buf = bytearray()
                     while not self.session:
                         seq, chunk = await sub.read_frame()
                         if self.pipe.speech_pending or self.mod._turn_tasks:
                             buf.clear()
+                            background.clear()
                             self._reset_wake = True
                             continue
                         if last is None or seq != last + 1:
                             buf.clear()
+                            background.clear()
                             self._reset_wake = True
                         last = seq
                         buf.extend(chunk)
                         if len(buf) < 2560:
                             continue
                         label = self.mod.cfg.get("wake_keyword", "小鸭小鸭")
+                        if self.mod.cfg.get("adaptive_speech_threshold") is True:
+                            background.append(ac_rms(buf))
+                        else:
+                            background.clear()
                         hit = await self.pipe.runtime.wake(bytes(buf), label, self._reset_wake, mode)
                         buf.clear()
                         self._reset_wake = False
                         if (hit and not self.session and not self.pipe.speech_pending and not self.mod._turn_tasks and
                                 label == self.mod.cfg.get("wake_keyword", "小鸭小鸭")):
-                            self.mod.log.info("voice.wake detected")
+                            self._wake_threshold = (_speech_threshold(background)
+                                                    if self.mod.cfg.get("adaptive_speech_threshold") is True
+                                                    else _DEFAULT_SPEECH_RMS)
+                            self.mod.log.info("voice.wake detected speech_threshold=%.0f", self._wake_threshold)
                             self.mod.emit("ai.wake", {"label": label})
                             await self._start_wake_dialog()
                             break
