@@ -12,6 +12,32 @@ from zeluxd.hub import Hub
 
 
 class MotionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_voice_catalog_uses_loaded_models_and_available_builtins(self):
+        motion = RobotdMotion('/unused')
+        responses = {'robot.policies': {'enabled': True, 'skills': ['roulade']},
+                     'robot.skills': {'skills': [{'name': 'missing'}], 'built_in': ['ground_pick']}}
+        motion._call_once = AsyncMock(side_effect=responses.__getitem__)
+        self.assertEqual(await motion.loaded_skills(), {'roulade', 'ground_pick'})
+        del responses['robot.skills']['built_in']  # robotd omits an empty list
+        self.assertEqual(await motion.loaded_skills(), {'roulade'})
+        responses['robot.policies']['enabled'] = False
+        self.assertFalse(await motion.loaded_skills())
+
+    async def test_manual_takeover_while_waiting_for_socket_drops_voice_skill(self):
+        motion = RobotdMotion('/unused')
+        motion.enabled = True
+        motion._drive_reader, motion._drive_writer = object(), object()
+        motion._exchange = AsyncMock()
+        guard = Mock()
+        async with motion._drive_rpc_lock:
+            task = asyncio.create_task(motion.skill('roulade', before_send=guard))
+            await asyncio.sleep(0)
+            guard.side_effect = RobotdRefused('manual takeover')
+        with self.assertRaisesRegex(RobotdRefused, 'takeover'):
+            await task
+        motion._exchange.assert_not_awaited()
+        self.assertTrue(motion.enabled)
+
     async def test_virtual_triggers_share_one_opening_and_release_independently_of_speed(self):
         pad = self.session_pad()
         pad._drive_owner, pad._armed, pad._axes = 'web', True, {}

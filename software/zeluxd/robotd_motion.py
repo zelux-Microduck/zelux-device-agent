@@ -76,7 +76,18 @@ class RobotdMotion:
         """Poll telemetry on its own socket even while the driving lease is active."""
         return await self._call_once('robot.health')
 
-    async def call(self, method, params=None):
+    async def loaded_skills(self):
+        policies, catalog = await asyncio.gather(
+            self._call_once('robot.policies'), self._call_once('robot.skills'))
+        if policies.get('enabled') is not True:
+            return set()
+        # catalog.skills is editable configuration, and may include missing files.
+        skills, built_in = policies.get('skills', []), catalog.get('built_in', [])
+        if not isinstance(skills, list) or not isinstance(built_in, list):
+            raise ValueError('主控动作清单格式无效')
+        return set(skills) | set(built_in)
+
+    async def call(self, method, params=None, *, before_send=None):
         epoch = self._epoch
         writer = self._drive_writer
         async def exchange_session():
@@ -87,6 +98,10 @@ class RobotdMotion:
                     raise RuntimeError('嘴部请求的驾驶连接已被替换')
                 if self._drive_reader is None or self._drive_writer is None:
                     raise RuntimeError('robotd driver session disconnected')
+                if before_send:
+                    if epoch != self._epoch or writer is not self._drive_writer or not self.enabled:
+                        raise RobotdRefused('驾驶会话已变化，本次动作已取消')
+                    before_send()
                 try:
                     return await self._exchange(self._drive_reader, self._drive_writer, method, params)
                 except RobotdRefused:
@@ -98,7 +113,7 @@ class RobotdMotion:
                     # A missed velocity acknowledgement is not a disconnected socket.
                     # The next serialized RPC skips late responses using request IDs.
                     # Never replay a stale velocity or reacquire a driver lease here.
-                    if method not in ('robot.move', 'robot.stop', 'robot.mouth'):
+                    if method not in ('robot.move', 'robot.stop', 'robot.mouth', 'robot.do'):
                         await self._close_driver_session()
                     raise
                 except BaseException:
@@ -108,6 +123,8 @@ class RobotdMotion:
             return await asyncio.wait_for(exchange_session(), 1.0)
         if method == 'robot.mouth':
             raise RuntimeError('嘴部控制需要现有的驾驶连接')
+        if before_send:
+            raise RobotdRefused('驾驶连接已失效')
         return await self._call_once(method, params)
 
     async def _begin_driver_session(self):
@@ -203,7 +220,7 @@ class RobotdMotion:
             if self._stand_id is not None:
                 await self._close_driver_session()
 
-    async def skill(self, name):
+    async def skill(self, name, *, before_send=None):
         """Trigger a loaded network on the existing driver, without implicit enable."""
         if name not in ('sit_toggle', 'ground_pick', 'roulade', 'kick_left', 'kick_right'):
             raise ValueError('unsupported robot skill')
@@ -211,7 +228,8 @@ class RobotdMotion:
         async with self._control_lock:
             if epoch != self._epoch or not self.enabled or self._drive_writer is None:
                 raise RuntimeError('请先初始化并点击开始走；动作不会自动启用策略')
-            result = await self.call('robot.do', {'skill': name})
+            kwargs = {'before_send': before_send} if before_send else {}
+            result = await self.call('robot.do', {'skill': name}, **kwargs)
             if result.get('accepted') is not True:
                 raise RuntimeError(result.get('reason') or 'robotd 未确认动作请求')
             return result

@@ -256,7 +256,8 @@ class Hub:
         # Recording ownership is managed by the AI session. Releasing a button or
         # closing a tab must also work while a long model request is in flight.
         action = args.get("op") if op == "op" else op
-        if mod_name == "ai" and action in ("listen", "stop", "cancel", "voice_stop"):
+        if mod_name == "ai" and (action in ("listen", "stop", "cancel", "voice_stop")
+                                 or (action == "chat" and mod.is_stop_phrase(args.get("text")))):
             return await mod.cmd(action, args)
         lock = self.locks.setdefault(mod_name, asyncio.Lock())
         preempt = mod_name in ("servos", "servo") and (

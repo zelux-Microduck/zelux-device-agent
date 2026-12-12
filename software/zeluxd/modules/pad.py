@@ -18,9 +18,10 @@ import math
 import os
 import struct
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
-from ..errors import denied, hardware
+from ..errors import ZeluxError, denied, hardware
 from .base import BaseModule
 
 # ---------- 手感参数（前端要一模一样地画，所以是常量） ----------
@@ -78,8 +79,19 @@ JS_EVENT = struct.Struct("<IhBB")
 TAP_HOLD_S = 3.0                            # 十字上长按 3 s 切走路/轮滑
 
 
+@dataclass
+class VoiceForward:
+    speed: float
+    until: float
+    finished: asyncio.Future
+    sent: bool = False
+    writing: asyncio.Task | None = None
+
+
 class Module(BaseModule):
     name = "pad"
+    _manual_revision = 0
+    _voice_forward: VoiceForward | None = None
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
@@ -140,6 +152,7 @@ class Module(BaseModule):
         self.log.info("手柄模块就绪（绑定 %d 键，虚拟手柄随时可用）", len(self._bindings))
 
     async def stop(self) -> None:
+        self.cancel_voice_input("手柄服务已停止")
         self._cancel_skill_holds()
         if self._hold_task:
             self._hold_task.cancel()
@@ -283,6 +296,8 @@ class Module(BaseModule):
         self._last_sticks = time.monotonic()
         self._armed = True
         self._mouth_target = max(triggers)
+        if self._mouth_target:
+            self.cancel_voice_input("手柄扳机已接管")
 
         # Linux 摇杆往上推是负值，映射成"往前开是正 vx"
         vx = -self._shape(ly) * self._limits["vx"]
@@ -297,8 +312,44 @@ class Module(BaseModule):
         self._target = (self._cap(vx, self._limits["vx"], HARD_VX),
                         self._cap(vy, self._limits["vx"], HARD_VY),
                         self._cap(wz, self._limits["wz"], HARD_WZ))
+        if any(self._target):
+            self.cancel_voice_input("手柄已接管")
         self._dirty = True
         self._wake.set()
+
+    def voice_control_stamp(self):
+        if not self._armed or self._drive_state != "ready":
+            raise denied("请先站稳并启用驾驶")
+        if any(self._target) or self._pressed or self._mouth_target:
+            raise denied("手柄正在操控，请先松开摇杆、扳机和按键")
+        return self._drive_generation, self._manual_revision
+
+    def cancel_voice_input(self, reason, *, status="denied"):
+        self._manual_revision += 1
+        window = self._voice_forward
+        if window:
+            self._voice_forward = None
+            if window.writing and window.writing is not asyncio.current_task():
+                window.writing.cancel()
+            if not window.finished.done():
+                window.finished.set_result(ZeluxError(reason, status))
+            self._wake.set()
+
+    async def voice_forward(self, speed, seconds):
+        self.voice_control_stamp()
+        if self._voice_forward:
+            raise denied("已有语音前进正在执行")
+        window = VoiceForward(min(speed, self._limits["vx"]), time.monotonic() + seconds,
+                              asyncio.get_running_loop().create_future())
+        self._voice_forward = window
+        self._wake.set()
+        try:
+            error = await asyncio.wait_for(window.finished, seconds + 1)
+            if error:
+                raise error
+        finally:
+            if self._voice_forward is window:
+                self.cancel_voice_input("语音前进已取消")
 
     async def _op_drive(self, args: dict, *, ownership_only=False, policy_only=False) -> dict:
         on = args.get("on", True)
@@ -352,6 +403,7 @@ class Module(BaseModule):
             # Retain identity until exit completes: cancellation during the initial stop
             # must still let WebSocket disconnect cleanup find and retire this owner.
             self._drive_state = "exiting"
+            self.cancel_voice_input("驾驶已退出")
             self._armed = False
             self._mouth_target = 0.0
             self._set_target(0.0, 0.0, 0.0)
@@ -467,6 +519,7 @@ class Module(BaseModule):
                 or args.get("_client_session") != self._drive_owner
                 or args.get("lease_generation") != self._drive_generation):
             raise denied("该页面已不持有驾驶控制权；不会停止其他驾驶者")
+        self.cancel_voice_input("手柄已要求停车")
         self._set_target(0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
         await self._send_speed(0.0, 0.0, 0.0)
@@ -491,6 +544,7 @@ class Module(BaseModule):
 
     def inhibit(self, reason="已停止驾驶，请显式重新启用") -> None:
         """Clear all queued intent before an emergency or failed request."""
+        self.cancel_voice_input(reason)
         self._cancel_skill_holds()
         self._clear_virtual_keys()
         if self._drive_owner:
@@ -671,6 +725,7 @@ class Module(BaseModule):
     async def _press(self, key: str) -> None:
         if key in self._pressed:
             return
+        self.cancel_voice_input("手柄按键已接管")
         self._pressed.add(key)
         action = self._bindings.get(key)
         if not action or action == "none":
@@ -796,6 +851,7 @@ class Module(BaseModule):
         self.log_event("坐下" if going_sit else "站起来", cat="pad")
 
     async def _request_slot(self, slot: str, source: str) -> dict:
+        self.cancel_voice_input("手柄已请求动作")
         if slot == "sit_toggle":
             slot = "sitstand"
         if slot not in SLOTS:
@@ -843,6 +899,7 @@ class Module(BaseModule):
             now = time.monotonic()
 
             if self._armed and self._last_sticks and now - self._last_sticks > HEARTBEAT_S:
+                self.cancel_voice_input("手柄心跳已中断")
                 # 心跳失联停车：页面卡死、WiFi 掉线、手指滑出浏览器都靠这一条兜住
                 self._set_target(0.0, 0.0, 0.0)
                 self._mouth_target = 0.0
@@ -858,15 +915,42 @@ class Module(BaseModule):
                 self._dirty = False
                 continue
 
+            if self._voice_forward and (not self._armed or self._drive_state != "ready"):
+                self.cancel_voice_input("驾驶已退出")
             if not self._dirty and not self._armed:
                 continue
             self._dirty = False
             vx, vy, wz = self._target
+            window = self._voice_forward
+            ending = window is not None and now >= window.until
+            if window and not ending:
+                vx = min(window.speed, self._limits["vx"])
             if not self._armed:
                 vx = vy = wz = 0.0
             self._applied = (vx, vy, wz)
             self._moving = any(abs(v) > 1e-4 for v in self._applied)
-            await self._send_speed(vx, vy, wz)
+            if window:
+                # If a manual input arrives while robotd's RPC lock is occupied,
+                # discard this queued write before the manual frame gets its turn.
+                window.writing = asyncio.create_task(self._send_speed(vx, vy, wz))
+                try:
+                    await window.writing
+                except asyncio.CancelledError:
+                    if asyncio.current_task().cancelling() or self._voice_forward is window:
+                        raise
+                finally:
+                    window.writing = None
+                if self._voice_forward is not window:
+                    continue
+                if ending:
+                    error = None if window.sent else ZeluxError("未确认前进指令送达", "unknown")
+                    self._voice_forward = None
+                    if not window.finished.done():
+                        window.finished.set_result(error)
+                else:
+                    window.sent = True
+            else:
+                await self._send_speed(vx, vy, wz)
 
     async def _send_speed(self, vx: float, vy: float, wz: float) -> None:
         generation = self._drive_generation
@@ -913,6 +997,7 @@ class Module(BaseModule):
         # not the lease, so its owner can still exit and confirm policy shutdown.
         # Do not replay failed movement while waiting for fresh input. Robotd's
         # deadman remains responsible for clearing any previously delivered speed.
+        self.cancel_voice_input(reason, status="unknown")
         self._target = (0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
         self._mouth_target = 0.0

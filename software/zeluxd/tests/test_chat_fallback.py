@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from zeluxd.errors import ZeluxError
 from zeluxd.modules import ai
-from zeluxd.tests.test_skills import REAL_SKILLS, make_module
+from zeluxd.tests.test_skills import REAL_SKILLS, driving_fixture, make_module
 
 
 def stream(text, *, done=True):
@@ -267,6 +267,29 @@ class ChatFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.hal.poses, ["sit"])
         self.assertEqual(self.paths(), ["/cloud/chat/completions", "/local/models", "/local/chat/completions"])
         self.assertEqual(sum(call.args[0] == "好，我坐下。" for call in self.say.await_args_list), 1)
+
+    async def test_local_fallback_model_skill_is_sent_and_announced_once(self):
+        self.enable()
+        _, feedback = driving_fixture(self.mod)
+        self.local = stream('{"skill":"robot_action","args":{"action":"roulade"}}')
+        async def submit(name, *, before_send):
+            before_send()
+            feedback(name)
+            asyncio.get_running_loop().call_later(.07, feedback, "stand")
+            return {"accepted": True}
+        self.hal.robot_skill = AsyncMock(side_effect=submit)
+        proposal = await self.chat("请向前滚一圈")
+        self.assertEqual(proposal["model_route"], "local_fallback")
+        self.assertIn("「翻滚」", proposal["speech"])
+        self.hal.robot_skill.assert_not_awaited()
+        feedback("walk")
+        self.say.reset_mock()
+        result = await self.chat("确认执行")
+        self.say.assert_awaited_once_with("翻滚动作已结束。")
+        self.assertEqual(result["data"]["status"], "completed")
+        await self.chat("确认执行")
+        self.assertEqual(self.hal.robot_skill.await_count, 1)
+        self.assertEqual(self.paths(), ["/cloud/chat/completions", "/local/models", "/local/chat/completions"])
 
     async def test_stopping_while_checking_readiness_never_starts_local(self):
         self.enable()

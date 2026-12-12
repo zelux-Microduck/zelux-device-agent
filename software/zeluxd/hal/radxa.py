@@ -357,8 +357,13 @@ class RadxaHal(Hal):
     async def cancel_stand(self) -> None:
         await self._robot_motion.cancel_stand()
 
-    async def robot_skill(self, name: str) -> dict:
-        return await self._robot_motion.skill(name)
+    async def loaded_robot_skills(self) -> set[str]:
+        return await self._robot_motion.loaded_skills()
+
+    async def robot_skill(self, name: str, *, before_send=None) -> dict:
+        if before_send is None:
+            return await self._robot_motion.skill(name)
+        return await self._robot_motion.skill(name, before_send=before_send)
 
     async def pose(self, name: str) -> None:
         if await self._to_motiond({"t": "pose", "name": name}):

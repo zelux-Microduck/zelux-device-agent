@@ -111,7 +111,10 @@ class Hal(abc.ABC):
     async def pose(self, name: str) -> None:
         """姿势意图：zero/stand/sit/fold。"""
 
-    async def robot_skill(self, name: str) -> dict:
+    async def loaded_robot_skills(self) -> set[str]:
+        return set()
+
+    async def robot_skill(self, name: str, *, before_send=None) -> dict:
         """Request a loaded controller-owned skill; never write servos here."""
         raise hardware("robot skills are unavailable on this HAL")
 

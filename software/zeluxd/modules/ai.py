@@ -26,6 +26,7 @@ from typing import Any, Callable
 from ..audio_playback import MusicTrack
 from ..robotd_motion import RobotdMotion
 from ..voice_pipeline import VoicePipeline
+from ..voice_motion import LABELS as MOTION_LABELS, VoiceMotion
 from .. import voice_settings
 from ..errors import ZeluxError, denied, unsupported
 from .base import BaseModule
@@ -166,6 +167,7 @@ class Skill:
     calls: int = 0
     last_error: str | None = None
     ctx: Any = None
+    motion_intent: Callable | None = None
 
     def public(self) -> dict:
         return {
@@ -549,6 +551,7 @@ class SkillManager:
         run = getattr(module, "run", None)
         if not callable(run):
             raise SkillError("handler.py 里没有 def run(ctx, text, args)")
+        skill.motion_intent = getattr(module, "motion_intent", None)
         return run
 
     # ---------------- 查询 ----------------
@@ -937,6 +940,7 @@ class Module(BaseModule):
             self.save_store(self.cfg)
         self._history = {}
         self._pending_actions = {}
+        self.voice_motion = VoiceMotion(self)
         self._local_models = []
         self._cloud_verified = None
         self._turn_tasks = {}
@@ -1022,6 +1026,7 @@ class Module(BaseModule):
             "listening": self.pipeline.listening,
             "latency_ms": self._latency.get("total"),
             "skills": self.registry.count(),
+            "motion": self.voice_motion.status,
             "speaking": self.pipeline.speaking,
             "last_reply": (self._last_reply or "")[:120],
             # 新增字段（不改协议版本）：分段耗时 + 链路能力，前端可以只认 latency_ms
@@ -1476,7 +1481,7 @@ class Module(BaseModule):
         except Exception as exc:
             raise ZeluxError(f"脖子没动起来（{type(exc).__name__}），检查舵机总线是不是被占着", "hardware")
 
-    async def do_stop_motion(self) -> None:
+    async def do_stop_motion(self, *, strict=False) -> None:
         """停下：撤销所有动作任务，速度归零。不卸力。"""
         for fut in list(self._motion_futs):
             fut.cancel()
@@ -1484,7 +1489,28 @@ class Module(BaseModule):
         try:
             await self.hal.move(0.0, 0.0, 0.0)
         except Exception:
-            pass
+            if strict:
+                raise
+
+    @staticmethod
+    def is_stop_phrase(text):
+        return str(text).strip(" \t\r\n。！？!?，,.") in ("停下", "别动", "停住", "不许动")
+
+    async def _voice_stop(self):
+        active = self.voice_motion.status
+        if active:
+            active["stop_requested"] = True
+        pad = getattr(self.ctx.hub, "modules", {}).get("pad")
+        if pad:
+            pad.cancel_voice_input("收到语音停车请求")
+        self._pending_actions.clear()
+        try:
+            await self.do_stop_motion(strict=True)
+        except Exception:
+            return {"speech": "停车指令未收到主控确认。", "data": {"action": "stop", "status": "unknown"}}
+        return {"speech": ("已请求速度归零。" if active and active["action"] == "forward"
+                           else "已请求速度归零。已启动的模型动作可能仍在继续。"),
+                "data": {"action": "stop", "status": "stop_acknowledged"}}
 
     async def stop_all(self) -> dict:
         """急停链路里 AI 这一侧：闭嘴 + 停动作。舵机卸力仍走 hub.relax。"""
@@ -1530,6 +1556,11 @@ class Module(BaseModule):
         self._turn_tasks[task] = conversation
         token = self.pipeline.owner.set(conversation)
         try:
+            if self.is_stop_phrase(text):
+                route = self.registry.match(text.strip())
+                if route and route.skill.id == "robot_action":
+                    self._turn += 1
+                    return await self._turn_skill(route, text, t0 or _now(), asr_ms, self._turn, source)
             async with self._turn_lock:
                 history = self._history.setdefault(conversation, [])
                 reply = await self._handle_text(text, source, t0, asr_ms, history)
@@ -1588,13 +1619,14 @@ class Module(BaseModule):
             elif intent in ("取消", "不要", "算了"):
                 speech = "好的，动作已取消。"
             else:
-                _, route, phrase = pending
+                _, route, phrase, control = pending
                 if self.registry.get(route.skill.id) is not route.skill or not route.skill.enabled:
                     speech = "动作技能已变更，请重新选择动作。"
                 elif reason := await self._motion_blocker():
                     speech = reason
                 else:
-                    return await self._turn_skill(route, phrase, t0, asr_ms, turn, source, confirmed=True)
+                    return await self._turn_skill(route, phrase, t0, asr_ms, turn, source, confirmed=True,
+                                                  control=control)
             await self.pipeline.say(speech)
             self.emit("ai.reply", {"text": speech, "source": "confirmation"})
             return {"ok": True, "speech": speech, "source": "confirmation"}
@@ -1615,7 +1647,7 @@ class Module(BaseModule):
         return await self._turn_llm(text, t0, asr_ms, turn, source, history)
 
     async def _turn_skill(self, route: Route, text: str, t0: float,
-                          asr_ms: int, turn: int, source: str, confirmed: bool = False) -> dict:
+                          asr_ms: int, turn: int, source: str, confirmed: bool = False, control=None) -> dict:
         skill = route.skill
         blocked = self._needs_reason(skill)
         t_skill = _now()
@@ -1624,11 +1656,11 @@ class Module(BaseModule):
         elif route.missing:
             result = {"speech": route.question, "data": None, "skill": skill.id, "ask": True}
         else:
-            result = await self._run_skill(skill, text, route.args, confirmed)
+            result = await self._run_skill(skill, text, route.args, confirmed, control)
         skill_ms = _ms(t_skill)
 
         speech = str(result.get("speech") or "").strip() or "嗯，我没得出答案。"
-        started = await self.pipeline.say(speech)
+        started = {} if result.get("silent") else await self.pipeline.say(speech)
         t_tts = _ms(t0)
 
         bd = {"asr": int(asr_ms), "skill": skill_ms, "llm_first": 0,
@@ -1636,9 +1668,9 @@ class Module(BaseModule):
         self._finish_turn(bd, speech, source=f"skill:{skill.id}", turn=turn,
                           detail=f"技能 {skill.id}{'（缺参数）' if result.get('ask') else ''}",
                           engine=started.get("engine"))
-        self.emit("ai.reply", {"text": speech, "source": "skill", "skill": skill.id,
+        self.emit("ai.reply", {"text": speech, "source": "skill", "skill": skill.id, "turn": turn,
                                "data": result.get("data"), "display": result.get("display")})
-        return {"ok": True, "speech": speech, "source": "skill", "skill": skill.id,
+        return {"ok": True, "speech": speech, "source": "skill", "skill": skill.id, "turn": turn,
                 "data": result.get("data"), "display": result.get("display"),
                 "latency": bd, "engine": started.get("engine"),
                 **({"reason": started["reason"]} if "reason" in started else {})}
@@ -1661,18 +1693,33 @@ class Module(BaseModule):
             return "无法确认机器人安全状态，动作已取消。"
         return ""
 
-    async def _run_skill(self, skill: Skill, text: str, args: dict, confirmed=False) -> dict:
+    async def _run_skill(self, skill: Skill, text: str, args: dict, confirmed=False, control=None) -> dict:
         """单独 try：一个技能炸了不影响别的技能，也不影响这一轮回话。"""
         t0 = _now()
-        if "motion" in skill.permissions and not confirmed:
-            if skill.id == "robot_action" and text.strip(" 。！？!?") in ("停下", "别动", "停住", "不许动"):
-                await self.do_stop_motion()
-                return {"speech": "停了。", "data": {"action": "stop"}}
-            owner = self._turn_tasks[asyncio.current_task()]
-            self._pending_actions[owner] = (t0 + 30, Route(skill, dict(args), text), text)
-            return {"speech": f"准备执行「{text[:40]}」，请说确认执行。",
-                    "data": {"confirmation_required": True}}
         try:
+            if "motion" in skill.permissions:
+                if skill.id == "robot_action" and self.is_stop_phrase(text):
+                    return await self._voice_stop()
+                action = skill.motion_intent(text, args) if skill.motion_intent else None
+                if action is not None:
+                    if action not in MOTION_LABELS:
+                        raise denied("当前后台不支持这个语音动作")
+                    stamp = self.voice_motion.pad.voice_control_stamp()
+                    if not confirmed and (reason := await self._motion_blocker()):
+                        raise denied(reason)
+                    await self.voice_motion.prepare(action, stamp)
+                    if confirmed:
+                        if control != (action, stamp):
+                            raise denied("驾驶控制或动作已变化，请重新发起动作")
+                        skill.calls += 1
+                        return await self.voice_motion.execute(action, stamp)
+                    control = (action, stamp)
+                if not confirmed:
+                    owner = self._turn_tasks[asyncio.current_task()]
+                    self._pending_actions[owner] = (_now() + 30, Route(skill, dict(args), text), text, control)
+                    description = MOTION_LABELS[action] if action else text[:40]
+                    return {"speech": f"准备执行「{description}」，请说确认执行。",
+                            "data": {"confirmation_required": True, **({"action": action} if action else {})}}
             out = await asyncio.wait_for(
                 asyncio.to_thread(self._call_handler, skill, text, args), timeout=SKILL_TIMEOUT)
             skill.last_error = None
@@ -1832,7 +1879,7 @@ class Module(BaseModule):
                         self.emit("ai.reply", {"text": speech, "source": "skill", **route,
                                                "skill": skill.id, "data": result.get("data")})
                         return {"ok": True, "speech": speech, "source": "skill",
-                                "skill": skill.id, "latency": bd, **route}
+                                "skill": skill.id, "data": result.get("data"), "latency": bd, **route}
 
         if speak_head:
             rest = buf.strip()

@@ -1,14 +1,11 @@
-"""机器人动作：把"点个头""走两步"翻译成 hal 的姿势/速度意图。
+"""Translate spoken commands into motion intents.
 
-两个硬约束：
-
-1. 动作异步执行，handler 返回的答复表示已发出动作请求。
-2. **限速与急停不在这个文件里**。`ctx.move/pose/head` 会统一排队（间隔 ≥250 ms）、
-   限幅（vx ≤0.25、wz ≤0.7、头 ≤20°/25°），每一步复查 `hub.estop`，
-   急停一按就停手并回中位。技能作者改不了这些，也不该改。
+The Agent checks motion_intent at proposal and confirmation and returns the
+controller result. Other gestures use the existing SkillContext entry points.
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
 
@@ -19,7 +16,9 @@ ACTIONS = [
     (("停下", "别动", "停住", "不许动"), "stop"),
     (("点个头", "点点头", "点头"), "nod"),
     (("摇个头", "摇摇头", "摇头"), "shake"),
-    (("走两步", "往前走", "往前一点", "向前"), "forward"),
+    (("捡一下东西", "捡个东西", "捡东西", "拾取"), "ground_pick"),
+    (("翻个跟头", "翻跟头", "翻一个跟头", "前滚翻"), "roulade"),
+    (("走两步", "往前走", "往前一点", "向前走"), "forward"),
     (("后退", "往后退", "退后"), "back"),
     (("转个圈", "转圈", "转一圈"), "spin"),
     (("坐下", "坐下来", "蹲下"), "sit"),
@@ -29,12 +28,32 @@ ACTIONS = [
 ]
 
 
-def run(ctx, text, args) -> dict:
-    kind = ""
+def _kind(text):
+    command = text.strip().rstrip("吧。！!？? ").removeprefix("请").removeprefix("帮我")
+    if re.fullmatch(r"(?:前进|向前)(?:一下|两步)?", command):
+        return "forward"
+    if re.fullmatch(r"(?:翻滚|翻个滚|翻(?:个|一个)?(?:筋斗|跟斗))(?:一下)?", command):
+        return "roulade"
     for keys, name in ACTIONS:
         if any(k in text for k in keys):
-            kind = name
-            break
+            return name
+    return ""
+
+
+def motion_intent(text, args):
+    """The host validates this intent at proposal and again at confirmation."""
+    kind = _kind(text)
+    if not kind and "action" in args:
+        kind = args["action"]
+        if kind not in ("forward", "ground_pick", "roulade") or set(args) != {"action"}:
+            raise ZeluxError("当前语音模型动作仅支持短程前进、拾取和单次翻滚。", "unsupported")
+    return kind if kind in ("forward", "ground_pick", "roulade") else None
+
+
+def run(ctx, text, args) -> dict:
+    kind = _kind(text)
+    if kind in ("ground_pick", "roulade"):
+        return _said("当前后台未提供这个模型动作，请更新设备端。")
     if not kind:
         return _said("我能点头、摇头、走两步、转个圈、坐下、站起来。要哪个？", action="unknown")
 

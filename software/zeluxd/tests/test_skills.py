@@ -22,9 +22,13 @@ import unittest
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from zeluxd.errors import ZeluxError
 from zeluxd.modules.ai import Module
+from zeluxd.modules.pad import Module as Pad
+from zeluxd.modules.robot import Module as Robot
+from zeluxd.robotd_motion import RobotdMotion
 
 REAL_SKILLS = Path(__file__).resolve().parents[2] / "skills"
 BUILTIN = {"datetime", "weather", "express", "music", "robot_action", "timer", "system_status"}
@@ -149,6 +153,21 @@ def make_module(root: Path, skills_dir: Path | None = None):
     return Module(ctx), hal, hub
 
 
+def driving_fixture(mod):
+    pad, robot = Pad(mod.ctx), Robot(mod.ctx)
+    mod.ctx.hub.modules = {"pad": pad, "robot": robot}
+    pad._armed, pad._drive_state = True, "ready"
+    stamp = 0
+    def feedback(policy):
+        nonlocal stamp
+        stamp = max(stamp + 1, time.monotonic_ns())
+        robot._accept({"method": "robot.state", "params": {
+            "t_ns": stamp, "joints": [0] * 15, "policy": policy}})
+    feedback("walk")
+    mod.hal.loaded_robot_skills = AsyncMock(return_value={"roulade", "ground_pick"})
+    return pad, feedback
+
+
 def write_skill(root: Path, sid: str, meta: dict, code: str) -> Path:
     d = root / sid
     d.mkdir(parents=True, exist_ok=True)
@@ -235,30 +254,53 @@ class BuiltinSkillsTest(Base):
         self.assertEqual(self.hal.goals[0].get("torque"), True, "点头前要先给颈部上力")
 
     async def test_confirmed_forward_has_only_one_final_stop(self) -> None:
+        pad, _ = driving_fixture(self.mod)
         proposal = await self.mod.handle_text("往前走", source="voice")
         self.assertTrue(proposal["data"]["confirmation_required"])
         self.assertEqual(self.hal.moves, [])
-        reply = await self.mod.handle_text("确认执行", source="voice")
+        # Neutral web input keeps arriving while the one speed loop owns the output.
+        async def heartbeat():
+            while True:
+                pad._set_target(0., 0., 0.)
+                await asyncio.sleep(.025)
+        loop = asyncio.create_task(pad._speed_loop())
+        frames = asyncio.create_task(heartbeat())
+        try:
+            reply = await self.mod.handle_text("确认执行", source="voice")
+        finally:
+            loop.cancel()
+            frames.cancel()
+            await asyncio.gather(loop, frames, return_exceptions=True)
         self.assertEqual(reply["data"]["action"], "forward")
-        async with asyncio.timeout(4):
-            while not self.hal.moves or self.mod._motion_futs:
-                await asyncio.sleep(.02)
-        self.assertGreater(len(self.hal.moves), 1)
-        self.assertEqual(self.hal.moves[-1], (0.0, 0.0, 0.0))
-        self.assertEqual(set(self.hal.moves[:-1]), {(0.15, 0.0, 0.0)})
+        moving = (0.15, 0., 0.)
+        speeds = self.hal.moves[self.hal.moves.index(moving):]
+        stopped = speeds.index((0., 0., 0.))
+        self.assertGreater(stopped, 1)
+        self.assertEqual(set(speeds[:stopped]), {moving})
+        self.assertEqual(set(speeds[stopped:]), {(0., 0., 0.)})
+        self.assertEqual(reply["data"]["status"], "stop_acknowledged")
         self.assertEqual(self.mod.llm.calls, 0)
 
     async def test_voice_stop_does_not_restart_forward(self) -> None:
+        pad, _ = driving_fixture(self.mod)
         await self.mod.handle_text("往前走", source="voice")
-        await self.mod.handle_text("确认执行", source="voice")
-        async with asyncio.timeout(2):
-            while not self.hal.moves:
-                await asyncio.sleep(.01)
-        await self.mod.handle_text("停下", source="voice")
-        stopped = self.hal.moves.index((0.0, 0.0, 0.0))
-        # A delayed second request used to start 350 ms after confirmation.
-        await asyncio.sleep(.5)
-        self.assertEqual(set(self.hal.moves[stopped:]), {(0.0, 0.0, 0.0)})
+        loop = asyncio.create_task(pad._speed_loop())
+        request = asyncio.create_task(self.mod.handle_text("确认执行", source="voice"))
+        try:
+            async with asyncio.timeout(2):
+                while (.15, 0., 0.) not in self.hal.moves:
+                    await asyncio.sleep(.01)
+            count = len(self.hal.moves)
+            say = self.mod.pipeline.say = AsyncMock(return_value={})
+            stopped = await self.mod.handle_text("停下", source="voice")
+            self.assertEqual(stopped["data"]["status"], "stop_acknowledged")
+            await request
+            say.assert_awaited_once_with(stopped["speech"])
+            await asyncio.sleep(.5)
+            self.assertEqual(set(self.hal.moves[count:]), {(0.0, 0.0, 0.0)})
+        finally:
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
 
     async def test_latency_breakdown_recorded(self) -> None:
         await self.mod.handle_text("现在几点")
@@ -268,6 +310,216 @@ class BuiltinSkillsTest(Base):
             self.assertIn(key, bd)
         self.assertIsNotNone(st["latency_ms"])
         self.assertIn("ai.latency", self.hub.names())
+
+    async def test_short_motion_commands_route_without_cloud_or_actuation(self) -> None:
+        driving_fixture(self.mod)
+        self.mod.pipeline.say = AsyncMock(return_value={})
+        for phrase, action in (("前进", "forward"), ("请向前两步。", "forward"),
+                               ("翻滚", "roulade"), ("帮我翻个跟斗吧！", "roulade")):
+            proposal = await self.mod.handle_text(phrase)
+            self.assertEqual(proposal["data"], {"confirmation_required": True, "action": action})
+        self.assertEqual(self.mod.llm.calls, 0)
+        self.assertFalse(self.hal.moves)
+        for text in ("不要翻滚", "前进是什么意思", "讲一个翻筋斗的故事"):
+            self.assertIsNone(self.mod.registry.match(text))
+
+    async def test_voice_models_complete_only_after_entry_and_exit(self):
+        pad, feedback = driving_fixture(self.mod)
+        say = self.mod.pipeline.say = AsyncMock(return_value={})
+        for phrase, name in (("捡一下东西", "ground_pick"), ("翻个跟头", "roulade")):
+            with self.subTest(name=name):
+                feedback("walk")
+                async def submit(skill, *, before_send):
+                    before_send()
+                    feedback(skill)
+                    loop = asyncio.get_running_loop()
+                    loop.call_later(.06, feedback, skill + ":unwind")
+                    loop.call_later(.12, feedback, "walk")
+                    return {"accepted": True}
+                self.hal.robot_skill = AsyncMock(side_effect=submit)
+                proposal = await self.mod.handle_text(phrase, conversation="a")
+                self.assertTrue(proposal["data"]["confirmation_required"])
+                self.hal.robot_skill.assert_not_awaited()
+                wrong_owner = await self.mod.handle_text("确认", conversation="b")
+                self.assertIn("没有待确认", wrong_owner["speech"])
+                say.reset_mock()
+                reply, repeated = await asyncio.gather(
+                    self.mod.handle_text("确认", conversation="a"),
+                    self.mod.handle_text("确认", conversation="a"))
+                self.assertEqual(reply["data"], {"action": name, "status": "completed"})
+                self.assertEqual(self.hal.robot_skill.await_count, 1)
+                self.assertEqual(self.hal.robot_skill.await_args.args, (name,))
+                self.assertEqual(sum(c.args == (reply["speech"],) for c in say.await_args_list), 1)
+                self.assertIn("没有待确认", repeated["speech"])
+                self.assertNotIn("捡到了", reply["speech"])
+                self.assertFalse(pad._pressed)
+
+    @unittest.skipUnless(hasattr(asyncio, "start_unix_server"), "requires Unix sockets")
+    async def test_linux_voice_confirmation_uses_the_existing_driver_socket(self):
+        _, feedback = driving_fixture(self.mod)
+        self.mod.config.mode = "linux"
+        self.mod.config.robotd_socket = self.root / "robot.sock"
+        self.hal.snapshot_power = lambda: {"pct": 50}
+        client = RobotdMotion(self.mod.config.robotd_socket)
+        self.hal.loaded_robot_skills = client.loaded_skills
+        self.hal.robot_skill = client.skill
+        methods = []
+        issued = []
+        driver_peer = asyncio.get_running_loop().create_future()
+        health = {"healthy": True, "imu": {"ready": True},
+                  "execution": {"policy_enabled": True, "driver": {"armed": True}}}
+        async def peer(reader, writer):
+            if not driver_peer.done():
+                driver_peer.set_result(writer)
+            try:
+                while line := await reader.readline():
+                    request = json.loads(line)
+                    method = request["method"]
+                    methods.append(method)
+                    result = {"robot.health": health, "robot.policies": {"enabled": True},
+                              "robot.skills": {"skills": [], "built_in": ["ground_pick"]}}.get(method)
+                    if method == "robot.do":
+                        issued.append((request["params"], writer))
+                        feedback("ground_pick")
+                        asyncio.get_running_loop().call_later(.08, feedback, "walk")
+                        result = {"accepted": True}
+                    writer.write(json.dumps({"id": request["id"], "result": result}).encode() + b"\n")
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_unix_server(peer, self.mod.config.robotd_socket):
+            client._drive_reader, client._drive_writer = await asyncio.open_unix_connection(client.path)
+            client.enabled = True
+            try:
+                res = await self.mod.handle_text("捡一下东西")
+                self.assertTrue(res["data"]["confirmation_required"])
+                self.assertFalse(issued)
+                reply = await self.mod.handle_text("确认执行")
+                self.assertEqual(reply["data"]["status"], "completed")
+                await self.mod.handle_text("确认执行")
+                self.assertEqual(issued, [({"skill": "ground_pick"}, driver_peer.result())])
+                self.assertEqual(methods.count("robot.health"), 2)
+                self.assertEqual(methods.count("robot.policies"), 2)
+                self.assertEqual(methods.count("robot.skills"), 2)
+                self.assertTrue(client.enabled)
+            finally:
+                await client.close()
+
+    async def test_catalog_and_input_are_rechecked_at_confirmation(self):
+        pad, feedback = driving_fixture(self.mod)
+        self.hal.robot_skill = AsyncMock()
+        self.hal.loaded_robot_skills.return_value = set()
+        for name in ("捡东西", "翻一个跟头"):
+            reply = await self.mod.handle_text(name)
+            self.assertIn("没有加载", reply["speech"])
+            self.assertFalse(self.mod._pending_actions)
+        self.hal.loaded_robot_skills.return_value = {"roulade"}
+        for change in ("catalog", "manual", "feedback"):
+            feedback("walk")
+            self.hal.loaded_robot_skills.return_value = {"roulade"}
+            proposal = await self.mod.handle_text("翻个跟头")
+            self.assertTrue(proposal["data"]["confirmation_required"])
+            if change == "catalog":
+                self.hal.loaded_robot_skills.return_value = set()
+            elif change == "manual":
+                pad._set_target(.1, 0., 0.)
+                pad._set_target(0., 0., 0.)
+            else:
+                feedback("roulade")
+            await self.mod.handle_text("确认")
+            self.hal.robot_skill.assert_not_awaited()
+
+    async def test_lost_receipt_and_manual_takeover_never_repeat_model(self):
+        pad, feedback = driving_fixture(self.mod)
+        say = self.mod.pipeline.say = AsyncMock(return_value={})
+        for outcome in ("lost", "manual", "stale", "replacement", "never_started"):
+            feedback("walk")
+            self.hub.events.clear()
+            async def submit(name, *, before_send):
+                before_send()
+                if outcome == "lost":
+                    raise TimeoutError()
+                if outcome != "never_started":
+                    feedback(name)
+                if outcome == "manual":
+                    asyncio.get_running_loop().call_later(.04, pad._set_target, -.1, 0., 0.)
+                if outcome == "replacement":
+                    asyncio.get_running_loop().call_later(.04, feedback, "other_skill")
+                return {"accepted": True}
+            self.hal.robot_skill = AsyncMock(side_effect=submit)
+            await self.mod.handle_text("地上捡东西")
+            say.reset_mock()
+            reply = await self.mod.handle_text("确认执行")
+            self.assertEqual(reply["data"]["status"], "unknown", outcome)
+            say.assert_awaited_once_with(reply["speech"])
+            await self.mod.handle_text("确认执行")
+            self.assertEqual(self.hal.robot_skill.await_count, 1)
+            pad._set_target(0., 0., 0.)
+
+    async def test_stick_takes_over_forward_with_no_late_zero_or_restart(self):
+        pad, _ = driving_fixture(self.mod)
+        await self.mod.handle_text("往前走")
+        loop = asyncio.create_task(pad._speed_loop())
+        request = asyncio.create_task(self.mod.handle_text("确认执行"))
+        try:
+            async with asyncio.timeout(2):
+                while (.15, 0., 0.) not in self.hal.moves:
+                    await asyncio.sleep(.01)
+            pad._set_target(-.12, 0., 0.)
+            result = await request
+            self.assertIn("手柄已接管", result["speech"])
+            await asyncio.sleep(.12)
+            after = self.hal.moves.index((-.12, 0., 0.))
+            self.assertEqual(set(self.hal.moves[after:]), {(-.12, 0., 0.)})
+        finally:
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
+
+    async def test_stop_during_model_does_not_report_physical_cancellation(self):
+        _, feedback = driving_fixture(self.mod)
+        entered = asyncio.Event()
+        async def submit(name, *, before_send):
+            before_send()
+            feedback(name)
+            entered.set()
+            return {"accepted": True}
+        self.hal.robot_skill = AsyncMock(side_effect=submit)
+        await self.mod.handle_text("翻跟头")
+        say = self.mod.pipeline.say = AsyncMock(return_value={})
+        request = asyncio.create_task(self.mod.handle_text("确认"))
+        await asyncio.wait_for(entered.wait(), 1)
+        stopped = await self.mod.handle_text("停下！")
+        result = await request
+        self.assertEqual(result["data"]["status"], "unknown")
+        self.assertIn("模型动作可能仍在继续", stopped["speech"])
+        say.assert_awaited_once_with(stopped["speech"])
+        self.hal.robot_skill.assert_awaited_once()
+
+    async def test_queued_forward_write_is_dropped_before_manual_takeover(self):
+        pad, _ = driving_fixture(self.mod)
+        queued = asyncio.Event()
+        async def move(vx, vy, wz):
+            if vx > 0:
+                queued.set()
+                await asyncio.Future()  # emulate waiting for the driver RPC lock
+            self.hal.moves.append((vx, vy, wz))
+        self.hal.move = move
+        await self.mod.handle_text("往前走")
+        loop = asyncio.create_task(pad._speed_loop())
+        try:
+            request = asyncio.create_task(self.mod.handle_text("确认执行"))
+            await asyncio.wait_for(queued.wait(), 1)
+            pad._set_target(-.1, 0., 0.)
+            self.assertIn("手柄已接管", (await request)["speech"])
+            async with asyncio.timeout(.5):
+                while (-.1, 0., 0.) not in self.hal.moves:
+                    await asyncio.sleep(.01)
+            self.assertFalse(any(speed[0] > 0 for speed in self.hal.moves))
+        finally:
+            loop.cancel()
+            await asyncio.gather(loop, return_exceptions=True)
 
     async def test_no_skill_falls_to_llm(self) -> None:
         res = await self.mod.handle_text("你叫什么名字")
