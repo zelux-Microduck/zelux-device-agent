@@ -175,10 +175,15 @@ class VoiceRuntime:
                 model = next((m for m in models if Path(str(m) + ".json").is_file()), None)
                 if not model:
                     raise ZeluxError("缺少 Piper 中文模型和同名 .onnx.json", "not_ready")
+                command = [self.piper, "--model", str(model), "--json-input", "--quiet"]
+                cpus = os.environ.get("ZELUX_PIPER_CPUS")
+                if cpus:
+                    launcher = Path(__file__).with_name("piper_cpu.py")
+                    command = [sys.executable, "-I", "-S", str(launcher), cpus, *command]
                 self._piper_proc = await asyncio.create_subprocess_exec(
-                    self.piper, "--model", str(model), "--json-input", "--quiet",
+                    *command,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=None if cpus else asyncio.subprocess.DEVNULL,
                 )
             proc = self._piper_proc
             try:

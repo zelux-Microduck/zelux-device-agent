@@ -4,10 +4,12 @@ from contextlib import asynccontextmanager
 import io
 import json
 import math
+import os
 import struct
 from pathlib import Path
 import queue
 import shutil
+import sys
 import tempfile
 from time import perf_counter
 import unittest
@@ -84,6 +86,51 @@ class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
     async def listen(self, owner, request, on, cancel=False):
         return await self.mod.cmd("listen", {"_client_session": owner, "request_id": request,
                                              "on": on, "cancel": cancel})
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux worker affinity")
+    async def test_piper_workers_stay_on_board_cpus_after_exec_and_reuse(self):
+        runtime = self.pipe.runtime
+        runtime.root = self.root / "models"
+        models = runtime.root / "tts"
+        models.mkdir(parents=True)
+        (models / "test.onnx").touch()
+        (models / "test.onnx.json").touch()
+        executable = self.root / "piper"
+        executable.write_text(f"#!{sys.executable}\n" + """
+import json, os, sys, threading, wave
+from pathlib import Path
+for line in sys.stdin:
+    out = Path(json.loads(line)["output_file"])
+    def worker():
+        before = sorted(os.sched_getaffinity(0))
+        try:
+            os.sched_setaffinity(0, set(map(int, os.environ["TEST_PARENT_CPUS"].split(","))))
+        except PermissionError:
+            pass
+        out.with_suffix(".json").write_text(json.dumps([before, sorted(os.sched_getaffinity(0))]))
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    with wave.open(str(out), "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", ""))
+        wav.writeframes(bytes(32))
+    print(out, flush=True)
+""", encoding="utf-8")
+        executable.chmod(0o755)
+        runtime.piper = str(executable)
+        parent = sorted(os.sched_getaffinity(0))
+        selected = parent[:1]
+        with patch.dict(os.environ, ZELUX_PIPER_CPUS=str(selected[0]),
+                        TEST_PARENT_CPUS=",".join(map(str, parent))):
+            for filename in ("probe.wav", "answer.wav"):
+                out = self.root / filename
+                await runtime._piper("测试", out)
+                self.assertEqual(json.loads(out.with_suffix(".json").read_text()), [selected, selected])
+                if filename == "probe.wav":
+                    first_pid = runtime._piper_proc.pid
+                else:
+                    self.assertEqual(runtime._piper_proc.pid, first_pid)
+        self.assertEqual(sorted(os.sched_getaffinity(0)), parent)
 
     async def test_ptt_performs_one_local_turn_without_key_and_retries_after_hw_error(self):
         self.audio.failed = True
