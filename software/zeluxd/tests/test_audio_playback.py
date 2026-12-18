@@ -1,5 +1,6 @@
 """Consumers deliver decoded PCM to the host owner. No real sound device is needed."""
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import io
 import json
@@ -20,7 +21,7 @@ from zeluxd import audio_playback
 from zeluxd.errors import ZeluxError
 from zeluxd.host_audio import HostAudio
 from zeluxd.tests.test_host_audio import Device
-from zeluxd.voice_capture import _speech_threshold, ac_rms
+from zeluxd.voice_capture import _WakeHandoff, _speech_threshold, ac_rms
 from zeluxd.tests.test_skills import FakeLLM, REAL_SKILLS, driving_fixture, make_module
 
 
@@ -50,7 +51,7 @@ class Audio:
         pass
 
     @asynccontextmanager
-    async def capture(self, *, mode, strict):
+    async def capture(self, *, mode, strict, handoff=None):
         assert mode == "mono" and strict
         self.opened.set()
         yield self
@@ -86,6 +87,53 @@ class MediaConsumersTest(unittest.IsolatedAsyncioTestCase):
     async def listen(self, owner, request, on, cancel=False):
         return await self.mod.cmd("listen", {"_client_session": owner, "request_id": request,
                                              "on": on, "cancel": cancel})
+
+    async def test_pack_probes_sherpa_then_piper_and_reuses_working_renderer(self):
+        runtime = self.pipe.runtime
+        runtime.root = self.root / "models"
+        folder = runtime.root / "tts"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "zh_CN-huayan-medium.onnx").touch()
+        (folder / "zh_CN-huayan-medium.onnx.json").touch()
+        (self.root / "espeak-ng-data").mkdir()
+        runtime.piper = str(self.root / "piper")
+        runtime.socket = self.root / "missing.sock"
+        async def render(text, path, engine):
+            if engine == "sherpa":
+                raise ZeluxError("incompatible model", "failed")
+            runtime._synth_engine = engine
+            runtime._synth_proc = Mock(returncode=None)
+        try:
+            with patch.object(runtime, "_paths", return_value=(runtime.root, runtime.python, runtime.piper)), \
+                    patch.object(runtime, "_render_local", side_effect=render) as attempt:
+                await runtime._probe_engines()
+                await runtime._probe_engines()
+                self.assertEqual(runtime.probe["tts"], "piper")
+                self.assertEqual([c.args[-1] for c in attempt.await_args_list], ["sherpa", "piper"])
+        finally:
+            runtime._synth_proc = None
+
+    async def test_repeated_piper_phrase_reuses_audio_and_still_plays_once_per_request(self):
+        runtime = self.pipe.runtime
+        data = wav_bytes()
+        async def synth(text, path, engine):
+            path.write_bytes(data)
+        runtime._render_local = AsyncMock(side_effect=synth)
+        started = Mock()
+        async def speak(text):
+            await runtime.speak(self.audio, text, "piper", "local-huayan", started)
+        await speak("好，我翻个跟头。")
+        await speak("好，我翻个跟头。")
+        self.assertEqual(runtime._render_local.await_count, 1)
+        self.assertEqual(self.audio.wav, [data, data])
+        self.assertEqual(started.call_count, 2)
+        for i in range(8):
+            await speak(f"第{i}句。")
+        await speak("好，我翻个跟头。")
+        self.assertEqual(runtime._render_local.await_count, 10)
+        await runtime.close()
+        await speak("好，我翻个跟头。")
+        self.assertEqual(runtime._render_local.await_count, 11)
 
     @unittest.skipUnless(sys.platform == "linux", "Linux worker affinity")
     async def test_piper_workers_stay_on_board_cpus_after_exec_and_reuse(self):
@@ -124,12 +172,12 @@ for line in sys.stdin:
                         TEST_PARENT_CPUS=",".join(map(str, parent))):
             for filename in ("probe.wav", "answer.wav"):
                 out = self.root / filename
-                await runtime._piper("测试", out)
+                await runtime._render_local("测试", out)
                 self.assertEqual(json.loads(out.with_suffix(".json").read_text()), [selected, selected])
                 if filename == "probe.wav":
-                    first_pid = runtime._piper_proc.pid
+                    first_pid = runtime._synth_proc.pid
                 else:
-                    self.assertEqual(runtime._piper_proc.pid, first_pid)
+                    self.assertEqual(runtime._synth_proc.pid, first_pid)
         self.assertEqual(sorted(os.sched_getaffinity(0)), parent)
 
     async def test_ptt_performs_one_local_turn_without_key_and_retries_after_hw_error(self):
@@ -199,7 +247,7 @@ for line in sys.stdin:
             async def read_frame(self):
                 return await batches.get()
         @asynccontextmanager
-        async def with_monitor(*, mode, strict):
+        async def with_monitor(*, mode, strict, handoff=None):
             if strict:
                 async with source(mode=mode, strict=True) as sub:
                     yield sub
@@ -561,7 +609,7 @@ for line in sys.stdin:
         self.assertEqual(self.mod.registry.get("datetime").calls, 1)
         self.assertEqual(self.mod.llm.calls, 0)
 
-    async def wake_at_handoff(self):
+    async def wake_at_handoff(self, first_batch=bytes(2560)):
         incoming, devices = queue.Queue(), []
         route = AsyncMock(return_value={"device": "fixture", "rate": 16000, "channels": 1})
         def factory(selected, direction):
@@ -575,11 +623,11 @@ for line in sys.stdin:
         original = audio.capture
         entering, allow, registered = asyncio.Event(), asyncio.Event(), asyncio.Event()
         @asynccontextmanager
-        async def capture(*, mode, strict):
+        async def capture(*, mode, strict, handoff=None):
             if strict:
                 entering.set()
                 await allow.wait()
-            async with original(mode=mode, strict=strict) as sub:
+            async with original(mode=mode, strict=strict, handoff=handoff) as sub:
                 if strict:
                     registered.set()
                 yield sub
@@ -588,7 +636,7 @@ for line in sys.stdin:
         self.pipe.runtime.probe["wake"] = "sherpa-kws"
         self.pipe.runtime.wake = AsyncMock(return_value=True)
         self.pipe.capture.configure()
-        incoming.put(bytes(2560))
+        incoming.put(first_batch)
         await asyncio.wait_for(entering.wait(), 2)
         return audio, devices, route, incoming, allow, registered
 
@@ -612,8 +660,118 @@ for line in sys.stdin:
         for chunk in [tail] * 8 + [quiet] * 28 + [onset] * 5 + [quiet] * 28:
             incoming.put(chunk)
         await asyncio.wait_for(dialog, 3)
-        self.pipe.runtime.recognize.assert_awaited_once_with(quiet * 12 + onset * 5 + quiet * 28, "sherpa")
+        early, question = self.pipe.runtime.recognize.await_args_list
+        self.assertTrue(early.args[0].startswith(bytes(2560)))
+        self.assertGreaterEqual(len(early.args[0]), 2560 + len(tail) * 8 + 5120)
+        self.assertEqual(question.args, (quiet * 12 + onset * 5 + quiet * 28, "sherpa"))
+        self.assertEqual(self.hub.names().count("ai.reply"), 1)
         self.assertTrue(devices[0].closed)
+
+    async def test_command_ending_before_the_cue_survives_handoff_exactly_once(self):
+        driving_fixture(self.mod)
+        self.mod.config.mode = "linux"
+        self.mod._motion_blocker = AsyncMock(return_value="")
+        self.mod.voice_motion.prepare = AsyncMock()
+        self.mod.voice_motion.execute = AsyncMock(return_value={
+            "speech": "前进已结束", "data": {"action": "forward", "status": "stop_acknowledged"}})
+        wake = struct.pack("<hh", -600, 600) * 640
+        first_word = struct.pack("<hh", -800, 800) * 160
+        last_word = struct.pack("<hh", -450, 450) * 160
+        audio, _, _, incoming, allow, _ = await self.wake_at_handoff(wake + first_word)
+        # The final frame reaches the monitor while the strict subscriber is still opening.
+        incoming.put(last_word)
+        async with asyncio.timeout(2):
+            while not next(iter(audio._capture.subscribers)).frames:
+                await asyncio.sleep(.005)
+        spoken = wake + first_word + last_word
+        async def recognize(pcm, mode):
+            self.assertEqual(mode, "sherpa")
+            self.assertEqual(pcm, spoken + bytes(len(pcm) - len(spoken)))
+            return "小鸭小鸭，前进。"
+        self.pipe.runtime.recognize.side_effect = recognize
+        async def speak(audio, text, mode, voice, on_started):
+            on_started("sherpa")
+            return "sherpa"
+        self.pipe.runtime.speak = AsyncMock(side_effect=speak)
+        allow.set()
+        for _ in range(35):
+            incoming.put(bytes(640))
+        async with asyncio.timeout(4):
+            while "ai.reply" not in self.hub.names():
+                await asyncio.sleep(.01)
+        await self.pipe.capture.stop()
+        self.pipe.runtime.recognize.assert_awaited_once()
+        self.assertEqual(self.hub.names().count("ai.asr_final"), 1)
+        self.assertEqual(self.hub.names().count("ai.reply"), 1)
+        self.mod.voice_motion.execute.assert_awaited_once()
+        self.assertEqual(self.mod.voice_motion.execute.await_args.args[0], "forward")
+        self.assertEqual([call.args[1] for call in self.pipe.runtime.speak.await_args_list], ["好，我往前走。"])
+
+    async def test_short_command_spoken_entirely_during_the_cue(self):
+        wake = struct.pack("<hh", -750, 750) * 960
+        word = struct.pack("<hh", -500, 500) * 160
+        quiet = bytes(640)
+        handoff = _WakeHandoff(None, 0, wake)
+        capture = self.pipe.capture
+        # These frames came from the capture queue during cue playback, after notch filtering.
+        cue = deque([(word, True, False)] * 8 + [(quiet, False, True)] * 5)
+        capture._wake_feedback = AsyncMock(return_value=(cue, True))
+        for _ in range(28):
+            self.audio.audio.put_nowait(quiet)
+        self.pipe.runtime.recognize.return_value = "小亚小鸭前进。"
+        pcm = await asyncio.wait_for(capture._utterance(True, after_wake=True, handoff=handoff), 1)
+        self.assertEqual(pcm, wake + word * 8 + quiet * 28)
+        self.assertEqual(handoff.text, "小亚小鸭前进。")
+        self.pipe.runtime.recognize.assert_awaited_once_with(wake + word * 8 + quiet * 8, "sherpa")
+
+    async def test_ambiguous_early_audio_keeps_listening_for_a_fresh_question(self):
+        quiet = bytes(640)
+        word = struct.pack("<hh", -800, 800) * 160
+        capture = self.pipe.capture
+        for transcript in ("小鸭小鸭", "小鸭小鸭不要前进", "小鸭小鸭前进了吗", "脚丫小鸭前倾。", "前进。"):
+            with self.subTest(transcript=transcript):
+                self.pipe.runtime.recognize.return_value = transcript
+                self.pipe.runtime.recognize.reset_mock()
+                handoff = _WakeHandoff(None, 0, word * 24)
+                capture._wake_feedback = AsyncMock(return_value=(deque(), False))
+                for frame in [quiet] * 32 + [word] * 5 + [quiet] * 28:
+                    self.audio.audio.put_nowait(frame)
+                pcm = await asyncio.wait_for(capture._utterance(True, after_wake=True, handoff=handoff), 1)
+                self.assertEqual(handoff.text, "")
+                self.assertEqual(pcm, quiet * 12 + word * 5 + quiet * 28)
+                self.pipe.runtime.recognize.assert_awaited_once()
+        self.assertFalse(self.hal.moves)
+        self.assertEqual(self.mod.llm.calls, 0)
+
+    async def test_cropped_forward_cannot_override_a_joined_negative_command(self):
+        capture = self.pipe.capture
+        quiet = bytes(640)
+        address = struct.pack("<hh", -450, 450) * 960
+        negation = struct.pack("<hh", -600, 600) * 160
+        forward = struct.pack("<hh", -800, 800) * 160
+        # The 120 ms gap after the negation opens normal VAD in mid-sentence.
+        handoff = _WakeHandoff(None, 0, address)
+        capture._wake_feedback = AsyncMock(return_value=(deque(), False))
+        for frame in [negation] * 6 + [quiet] * 6 + [forward] * 6 + [quiet] * 28:
+            self.audio.audio.put_nowait(frame)
+        async def transcribe(pcm, mode):
+            self.assertEqual(mode, "sherpa")
+            if pcm.startswith(address):
+                self.assertIn(negation * 6, pcm)
+                return "小鸭小鸭不要前进。"
+            self.assertNotIn(negation, pcm)
+            return "前进。"
+        self.pipe.runtime.recognize.side_effect = transcribe
+        self.mod.handle_text = AsyncMock()
+        async def stop_after_reply(*args, **kwargs):
+            capture.finish = True
+        self.pipe.say = AsyncMock(side_effect=stop_after_reply)
+        await asyncio.wait_for(capture._dialog("joined", "@wake", None, handoff), 2)
+        self.assertEqual(self.pipe.runtime.recognize.await_count, 2)
+        self.mod.handle_text.assert_not_awaited()
+        self.assertFalse(self.hal.moves)
+        replies = [data for event, data in self.hub.events if event == "ai.reply"]
+        self.assertEqual([reply["data"]["status"] for reply in replies], ["unmatched_command"])
 
     async def test_stopping_during_wake_handoff_releases_last_subscriber(self):
         audio, devices, _, _, _, _ = await self.wake_at_handoff()
@@ -622,88 +780,65 @@ for line in sys.stdin:
         self.assertTrue(devices[0].closed)
         self.pipe.runtime.recognize.assert_not_awaited()
 
-    async def run_wake_confirmation(self, answer):
-        driving_fixture(self.mod)
-        self.mod.voice_motion.execute = AsyncMock(return_value={"speech": "前进指令已结束。"})
-        audio, devices, _, incoming, allow, _ = await self.wake_at_handoff()
-        capture = self.pipe.capture
-        dialog = capture.task
-        self.pipe.runtime.wake.return_value = False
-        self.pipe.runtime.recognize.side_effect = ["向前走", "确认执行"]
-        quiet = bytes(640)
-        voice = struct.pack("<hh", -750, 750) * 160
-        prompt_echo = struct.pack("<hh", -4900, 4900) * 160
-        prompt_played = False
-        capture_devices_at_confirmation = []
-        async def speak(text):
-            nonlocal prompt_played
-            self.hal.said.append(text)
-            if "听到滴声" in text:
-                prompt_played = True
-                for _ in range(8):
-                    incoming.put(prompt_echo)
-                await asyncio.sleep(.23)
-            else:
-                capture.finish = True
-            return True
-        async def cue(tone, rate, channels, *, kind, on_started):
-            on_started()
-            if not prompt_played:
-                for frame in [quiet] * 9 + [voice] * 6 + [quiet] * 28:
-                    incoming.put(frame)
-                return
-            capture_devices_at_confirmation.extend(d for d in devices if d.direction == "capture" and not d.closed)
-            for offset in range(0, len(tone), 640):
-                block = tone[offset:offset+640]
-                if answer:
-                    mixed = [v + (-750 if i % 2 == 0 else 750)
-                             for i, (v,) in enumerate(struct.iter_unpack("<h", block))]
-                    block = struct.pack("<320h", *mixed)
-                incoming.put(block)
-                await asyncio.sleep(.02)
-            for frame in ([voice] * 4 if answer else []) + [quiet] * 28:
-                incoming.put(frame)
-        self.hal.speak = speak
-        audio.play_pcm = cue
-        allow.set()
-        await asyncio.wait_for(dialog, 13)
-        self.assertEqual(capture_devices_at_confirmation, [devices[0]])
-        self.assertTrue(prompt_played)
-        self.assertEqual(self.mod.llm.calls, 0)
-        self.assertFalse(self.mod._pending_actions)
-        self.assertNotIn("ai.error", self.hub.names())
-
-    async def test_confirm_spoken_over_the_listen_cue_executes_once(self):
-        await self.run_wake_confirmation(answer=True)
-        self.mod.voice_motion.execute.assert_awaited_once()
-        self.assertEqual(self.pipe.runtime.recognize.await_count, 2)
-        pcm, _ = self.pipe.runtime.recognize.await_args_list[1].args
-        self.assertNotIn(struct.pack("<hh", -4900, 4900) * 160, pcm)
-        self.assertGreater(ac_rms(pcm[:640]), 450)
-        self.assertIn("前进指令已结束。", self.hal.said)
-
-    async def test_prompt_echo_and_confirmation_cue_alone_cancel_the_action(self):
-        await self.run_wake_confirmation(answer=False)
-        self.mod.voice_motion.execute.assert_not_awaited()
-        self.pipe.runtime.recognize.assert_awaited_once()
-        self.assertIn("没有听到确认，动作已取消。", self.hal.said)
-
-    async def test_last_wake_turn_can_confirm_and_an_ambiguous_reply_cannot_execute(self):
+    async def test_wake_and_ptt_dispatch_after_the_short_notice_without_a_second_utterance(self):
         driving_fixture(self.mod)
         capture = self.pipe.capture
-        submit = self.mod.voice_motion.execute = AsyncMock(return_value={"speech": "动作已结束。"})
-        for answer, expected in (("不要确认执行", 0), ("确认执行", 1)):
-            with self.subTest(answer=answer):
-                capture._utterance = AsyncMock(return_value=bytes(3200))
-                self.pipe.runtime.recognize.side_effect = ["现在几点"] * 5 + ["前进", answer]
-                capture.command(True, "@wake", f"last-{expected}")
-                await asyncio.wait_for(capture.task, 4)
-                self.assertEqual(capture._utterance.await_count, 7)
-                self.assertTrue(capture._utterance.await_args.kwargs["confirmation"])
-                self.assertEqual(submit.await_count, expected)
-                self.assertEqual(self.mod.llm.calls, 0)
+        self.mod.config.mode = "linux"
+        self.mod._motion_blocker = AsyncMock(return_value="")
+        self.mod.voice_motion.prepare = AsyncMock()
+        self.mod.voice_motion.execute = AsyncMock(return_value={
+            "speech": "拾取动作已结束。", "data": {"action": "ground_pick", "status": "completed"}})
+        for owner, session in (("@wake", "wake-pick"), ("studio", "ptt-pick")):
+            with self.subTest(owner=owner):
+                rendering, start, drain = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                playing = asyncio.Event()
+                async def speak(audio, text, mode, voice, on_started):
+                    self.assertEqual(text, "好，我来捡东西。")
+                    rendering.set()
+                    await start.wait()
+                    on_started("sherpa")
+                    playing.set()
+                    await drain.wait()
+                    return "sherpa"
+                self.pipe.runtime.speak = AsyncMock(side_effect=speak)
+                self.pipe.runtime.recognize.reset_mock()
+                self.pipe.runtime.recognize.return_value = "小鸭小鸭，请捡东西。" if owner == "@wake" else "请捡东西。"
+                capture._utterance = AsyncMock(side_effect=[bytes(3200), b""])
+                self.mod.voice_motion.execute.reset_mock()
+                capture.command(True, owner, session)
+                dialog = capture.task
+                try:
+                    await asyncio.wait_for(rendering.wait(), 1)
+                    self.mod.voice_motion.execute.assert_not_awaited()
+                    start.set()
+                    await asyncio.wait_for(playing.wait(), 1)
+                    await asyncio.sleep(0)
+                    self.mod.voice_motion.execute.assert_not_awaited()
+                    self.assertFalse(dialog.done())
+                finally:
+                    start.set()
+                    drain.set()
+                await asyncio.wait_for(dialog, 2)
+                self.assertFalse(capture.command(True, owner, session)["accepted"])
+                self.mod.voice_motion.execute.assert_awaited_once()
+                self.pipe.runtime.recognize.assert_awaited_once()
+                self.pipe.runtime.speak.assert_awaited_once()
                 self.assertFalse(self.mod._pending_actions)
-                self.assertNotIn("ai.error", self.hub.names())
+
+    async def test_playback_error_after_the_first_sample_cancels_motion(self):
+        driving_fixture(self.mod)
+        self.mod.config.mode = "linux"
+        self.mod._motion_blocker = AsyncMock(return_value="")
+        self.mod.voice_motion.execute = AsyncMock()
+        async def speak(audio, text, mode, voice, on_started):
+            on_started("sherpa")
+            if text == "好，我往前走。":
+                raise ZeluxError("模拟播放中断", "hardware")
+            return "sherpa"
+        self.pipe.runtime.speak = AsyncMock(side_effect=speak)
+        reply = await self.mod.handle_text("前进", source="voice")
+        self.assertIn("动作已取消", reply["speech"])
+        self.mod.voice_motion.execute.assert_not_awaited()
 
     async def test_motion_confirmation_is_bound_to_owner_and_not_replayed(self):
         await self.mod.handle_text("点头", conversation="a")

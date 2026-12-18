@@ -253,11 +253,8 @@ class BuiltinSkillsTest(Base):
         self.assertTrue(self.hal.goals, "动作没到 HAL：ctx→事件循环 的线程安全入口断了")
         self.assertEqual(self.hal.goals[0].get("torque"), True, "点头前要先给颈部上力")
 
-    async def test_confirmed_forward_has_only_one_final_stop(self) -> None:
+    async def test_spoken_forward_has_one_announcement_and_one_final_stop(self) -> None:
         pad, _ = driving_fixture(self.mod)
-        proposal = await self.mod.handle_text("往前走", source="voice")
-        self.assertTrue(proposal["data"]["confirmation_required"])
-        self.assertEqual(self.hal.moves, [])
         # Neutral web input keeps arriving while the one speed loop owns the output.
         async def heartbeat():
             while True:
@@ -266,7 +263,7 @@ class BuiltinSkillsTest(Base):
         loop = asyncio.create_task(pad._speed_loop())
         frames = asyncio.create_task(heartbeat())
         try:
-            reply = await self.mod.handle_text("确认执行", source="voice")
+            reply = await self.mod.handle_text("小鸭小鸭，前进。", source="voice")
         finally:
             loop.cancel()
             frames.cancel()
@@ -280,12 +277,13 @@ class BuiltinSkillsTest(Base):
         self.assertEqual(set(speeds[stopped:]), {(0., 0., 0.)})
         self.assertEqual(reply["data"]["status"], "stop_acknowledged")
         self.assertEqual(self.mod.llm.calls, 0)
+        self.assertEqual(self.hal.said, ["好，我往前走。"])
+        self.assertFalse(self.mod._pending_actions)
 
     async def test_voice_stop_does_not_restart_forward(self) -> None:
         pad, _ = driving_fixture(self.mod)
-        await self.mod.handle_text("往前走", source="voice")
         loop = asyncio.create_task(pad._speed_loop())
-        request = asyncio.create_task(self.mod.handle_text("确认执行", source="voice"))
+        request = asyncio.create_task(self.mod.handle_text("往前走", source="voice"))
         try:
             async with asyncio.timeout(2):
                 while (.15, 0., 0.) not in self.hal.moves:
@@ -322,6 +320,100 @@ class BuiltinSkillsTest(Base):
         self.assertFalse(self.hal.moves)
         for text in ("不要翻滚", "前进是什么意思", "讲一个翻筋斗的故事"):
             self.assertIsNone(self.mod.registry.match(text))
+
+    def test_spoken_motion_accepts_only_an_address_at_the_start_and_a_complete_command(self):
+        for phrase in ("前进。", "小鸭小鸭前进", "小鸭、小鸭，请前进。", "小鸭，前进",
+                       "小亚小鸭前进。", "小亚，小鸭，请前进。"):
+            with self.subTest(phrase=phrase):
+                route = self.mod.registry.match(phrase, spoken=True)
+                self.assertEqual((route.skill.id, route.matched), ("robot_action", "前进"))
+        for phrase in ("不要前进", "小鸭小鸭，不要前进", "小鸭小鸭，前进了吗？",
+                       "刚才我说小鸭小鸭，前进。", "小鸭小鸭，前进再翻跟头", "小亚，前进",
+                       "小亚小鸭，不要前进", "小亚小鸭，请进", "脚丫小鸭前倾。", "请进"):
+            with self.subTest(phrase=phrase):
+                self.assertIsNone(self.mod.registry.match(phrase, spoken=True))
+        self.mod.cfg["wake_keyword"] = "机器鸭"
+        self.assertIsNone(self.mod.registry.match("小鸭小鸭，前进", spoken=True))
+        self.assertIsNone(self.mod.registry.match("机器，前进", spoken=True))
+        self.assertIsNone(self.mod.registry.match("小亚小鸭前进", spoken=True))
+        self.assertEqual(self.mod.registry.match("机器鸭，前进", spoken=True).matched, "前进")
+
+    async def test_first_clause_is_spoken_early_and_every_character_once(self) -> None:
+        self.mod.llm = FakeLLM("天空通常是蓝色的，这主要和阳光有关。")
+        say = self.mod.pipeline.say = AsyncMock(return_value={})
+        answer = await self.mod.handle_text("跟我聊聊")
+        pieces = [call.args[0] for call in say.await_args_list]
+        self.assertEqual(pieces, ["天空通常是蓝色的，", "这主要和阳光有关。"])
+        self.assertEqual("".join(pieces), answer["speech"])
+
+    async def test_spoken_motion_is_not_dispatched_after_failed_audio_or_a_state_change(self):
+        pad, feedback = driving_fixture(self.mod)
+        self.hal.robot_skill = AsyncMock()
+        for failure in ("speaker", "manual", "disabled", "model", "health"):
+            with self.subTest(failure=failure):
+                feedback("walk")
+                skill = self.mod.registry.get("robot_action")
+                skill.enabled = True
+                self.hal.loaded_robot_skills.return_value = {"roulade"}
+                self.mod._motion_blocker = AsyncMock(side_effect=["", "机身已卸力" if failure == "health" else ""])
+                async def say(text, **kwargs):
+                    if text == "好，我翻个跟头。":
+                        if failure == "speaker":
+                            return {"engine": "pending", "first_ms": None}
+                        if failure == "manual":
+                            pad._set_target(.1, 0., 0.)
+                            pad._set_target(0., 0., 0.)
+                        if failure == "disabled":
+                            skill.enabled = False
+                        if failure == "model":
+                            self.hal.loaded_robot_skills.return_value = set()
+                    return {"engine": "sherpa", "first_ms": 12}
+                self.mod.pipeline.say = AsyncMock(side_effect=say)
+                reply = await self.mod.handle_text("翻滚", source="voice")
+                self.assertNotIn("已结束", reply["speech"])
+                self.hal.robot_skill.assert_not_awaited()
+                self.assertFalse(self.mod._pending_actions)
+                skill.enabled = True
+
+    async def test_second_spoken_command_is_not_queued_behind_a_pending_announcement(self):
+        driving_fixture(self.mod)
+        waiting, release = asyncio.Event(), asyncio.Event()
+        async def speak(text):
+            waiting.set()
+            await release.wait()
+            return True
+        self.hal.speak = speak
+        self.mod.voice_motion.execute = AsyncMock(return_value={"speech": "已结束。"})
+        task = asyncio.create_task(self.mod.handle_text("前进", source="voice"))
+        try:
+            await asyncio.wait_for(waiting.wait(), 1)
+            with self.assertRaises(ZeluxError):
+                await self.mod.handle_text("前进", source="voice")
+        finally:
+            release.set()
+            await task
+        self.mod.voice_motion.execute.assert_awaited_once()
+        await self.mod.handle_text("确认执行", source="voice")
+        self.mod.voice_motion.execute.assert_awaited_once()
+
+    async def test_stop_while_rendering_cancels_the_announcement_and_dispatch(self):
+        driving_fixture(self.mod)
+        rendering = asyncio.Event()
+        self.mod.voice_motion.execute = AsyncMock()
+        async def speak(text):
+            if text == "好，我往前走。":
+                rendering.set()
+                await asyncio.Future()
+            self.hal.said.append(text)
+            return True
+        self.hal.speak = speak
+        motion = asyncio.create_task(self.mod.handle_text("前进", source="voice"))
+        await asyncio.wait_for(rendering.wait(), 1)
+        stop = await self.mod.handle_text("小鸭，小鸭，请停下。", source="voice")
+        with self.assertRaises(asyncio.CancelledError):
+            await motion
+        self.assertEqual(self.hal.said, [stop["speech"]])
+        self.mod.voice_motion.execute.assert_not_awaited()
 
     async def test_voice_models_complete_only_after_entry_and_exit(self):
         pad, feedback = driving_fixture(self.mod)
@@ -404,6 +496,12 @@ class BuiltinSkillsTest(Base):
                 self.assertEqual(methods.count("robot.policies"), 2)
                 self.assertEqual(methods.count("robot.skills"), 2)
                 self.assertTrue(client.enabled)
+                feedback("walk")
+                self.mod.pipeline.say = AsyncMock(return_value={"engine": "sherpa", "first_ms": 5})
+                direct = await self.mod.handle_text("捡东西", source="voice")
+                self.mod.pipeline.say.assert_awaited_once_with("好，我来捡东西。", wait=None, until_played=True)
+                self.assertEqual(direct["data"]["status"], "completed")
+                self.assertEqual(issued[1:], [({"skill": "ground_pick"}, driver_peer.result())])
             finally:
                 await client.close()
 

@@ -1,7 +1,7 @@
 """Translate spoken commands into motion intents.
 
-The Agent checks motion_intent at proposal and confirmation and returns the
-controller result. Other gestures use the existing SkillContext entry points.
+The Agent checks the motion intent before dispatch and returns the controller
+result. Other gestures use the existing SkillContext entry points.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ ACTIONS = [
     (("点个头", "点点头", "点头"), "nod"),
     (("摇个头", "摇摇头", "摇头"), "shake"),
     (("捡一下东西", "捡个东西", "捡东西", "拾取"), "ground_pick"),
-    (("翻个跟头", "翻跟头", "翻一个跟头", "前滚翻"), "roulade"),
+    (("翻个跟头", "翻跟头", "翻一个跟头", "前滚翻", "向前滚一圈"), "roulade"),
     (("走两步", "往前走", "往前一点", "向前走"), "forward"),
     (("后退", "往后退", "退后"), "back"),
     (("转个圈", "转圈", "转一圈"), "spin"),
@@ -41,7 +41,7 @@ def _kind(text):
 
 
 def motion_intent(text, args):
-    """The host validates this intent at proposal and again at confirmation."""
+    """Return the controller action, if this command uses the active driver."""
     kind = _kind(text)
     if not kind and "action" in args:
         kind = args["action"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import OrderedDict
 import importlib.util
 import json
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+import time
 import wave
 
 from .audio_playback import _reap, render, speak_espeak
@@ -29,8 +31,11 @@ class VoiceRuntime:
         self.probe = {}
         self.failures = {}
         self._probe_task = None
-        self._piper_proc = None
-        self._piper_lock = asyncio.Lock()
+        self._synth_proc = None
+        self._synth_engine = None
+        # At most 2 MiB of short local utterances. Keep generated speech in RAM.
+        self._local_wavs: OrderedDict[tuple[str, str, str], bytes] = OrderedDict()
+        self._synth_lock = asyncio.Lock()
         self._edge = False
         self._espeak = False
         self._rescan = asyncio.Event()
@@ -100,12 +105,14 @@ class VoiceRuntime:
             if self.mod.pipeline.capture.session or self.mod.pipeline.speaking:
                 return
             async with self._lock:
-                async with self._piper_lock:
+                async with self._synth_lock:
                     await self._close_worker()
-                    if self._piper_proc:
-                        await _reap(self._piper_proc)
-                        self._piper_proc = None
+                    if self._synth_proc:
+                        await _reap(self._synth_proc)
+                        self._synth_proc = None
                     self.root, self.python, self.piper = paths
+                    self._synth_engine = None
+                    self._local_wavs.clear()
                     self.probe.clear()
                     self.failures.clear()
         bundled_edge = Path(self.python).parent / "edge-tts"
@@ -131,16 +138,23 @@ class VoiceRuntime:
             tokens = (folder / "tokens.txt").is_file()
             if name == "tts" and self.piper and any(Path(str(model)+".json").is_file() for model in models):
                 # First load runs actual inference: an executable and a filename alone do not prove compatibility.
-                if self.probe.get(name) == "piper" and self._piper_proc and self._piper_proc.returncode is None:
+                if self.probe.get(name) == self._synth_engine and self._synth_proc and self._synth_proc.returncode is None:
                     continue
-                try:
-                    with tempfile.TemporaryDirectory(dir=self._workdir()) as tmp:
-                        await self._piper("好", Path(tmp)/"probe.wav")
-                    self.probe[name] = "piper"
-                    self.failures.pop(name, None)
+                engines = ["piper"]
+                if (folder / "zh_CN-huayan-medium.onnx") in models and (Path(self.piper).parent / "espeak-ng-data").is_dir():
+                    engines.insert(0, "sherpa")
+                for engine in engines:
+                    try:
+                        with tempfile.TemporaryDirectory(dir=self._workdir()) as tmp:
+                            await self._render_local("好", Path(tmp)/"probe.wav", engine)
+                        self.probe[name] = engine
+                        self.failures.pop(name, None)
+                        break
+                    except (OSError, ValueError, ZeluxError, EOFError, wave.Error, TimeoutError) as exc:
+                        self.failures[name] = str(exc)
+                        self.mod.log.warning("本地合成器 %s 探测失败：%s", engine, exc)
+                if self._synth_proc and self._synth_proc.returncode is None:
                     continue
-                except (OSError, ValueError, ZeluxError, EOFError, wave.Error) as exc:
-                    self.failures[name] = str(exc)
             valid = bool(tokens and models)
             transducer = all(any(folder.glob(k + "*.onnx")) for k in ("encoder", "decoder", "joiner"))
             mode = "sherpa"
@@ -168,30 +182,38 @@ class VoiceRuntime:
                 self.probe.pop(name, None)
                 self.failures[name] = str(exc)
 
-    async def _piper(self, text, path):
-        async with self._piper_lock:
-            if not self._piper_proc or self._piper_proc.returncode is not None:
+    async def _render_local(self, text, path, engine="piper"):
+        async with self._synth_lock:
+            if self._synth_proc and self._synth_engine != engine:
+                await _reap(self._synth_proc)
+                self._synth_proc = None
+            if not self._synth_proc or self._synth_proc.returncode is not None:
                 models = sorted((self.root / "tts").glob("*.onnx"))
                 model = next((m for m in models if Path(str(m) + ".json").is_file()), None)
                 if not model:
                     raise ZeluxError("缺少 Piper 中文模型和同名 .onnx.json", "not_ready")
                 command = [self.piper, "--model", str(model), "--json-input", "--quiet"]
+                if engine == "sherpa":
+                    command = [self.python, "-I", str(Path(__file__).with_name("huayan_tts.py")),
+                               str(self.root / "tts/zh_CN-huayan-medium.onnx"),
+                               str(Path(self.piper).parent / "espeak-ng-data")]
                 cpus = os.environ.get("ZELUX_PIPER_CPUS")
                 if cpus:
                     launcher = Path(__file__).with_name("piper_cpu.py")
                     command = [sys.executable, "-I", "-S", str(launcher), cpus, *command]
-                self._piper_proc = await asyncio.create_subprocess_exec(
+                self._synth_proc = await asyncio.create_subprocess_exec(
                     *command,
                     stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                     stderr=None if cpus else asyncio.subprocess.DEVNULL,
                 )
-            proc = self._piper_proc
+                self._synth_engine = engine
+            proc = self._synth_proc
             try:
                 proc.stdin.write((json.dumps({"text": text, "output_file": str(path)}) + "\n").encode())
                 await proc.stdin.drain()
                 reply = await asyncio.wait_for(proc.stdout.readline(), 40)
                 if os.fsdecode(reply).strip() != str(path):
-                    raise ZeluxError("Piper 没有确认 WAV 输出", "failed")
+                    raise ZeluxError(f"{engine} 没有确认 WAV 输出", "failed")
                 # The CLI prints its acknowledgment immediately before closing the WAV file.
                 for retry in range(3):
                     try:
@@ -201,10 +223,10 @@ class VoiceRuntime:
                     except (EOFError, wave.Error):
                         pass
                     await asyncio.sleep(.01)
-                raise ZeluxError("Piper 未生成音频", "failed")
+                raise ZeluxError(f"{engine} 未生成音频", "failed")
             except BaseException:
                 await _reap(proc)
-                self._piper_proc = None
+                self._synth_proc = None
                 raise
 
     async def _close_worker(self):
@@ -220,14 +242,15 @@ class VoiceRuntime:
             self._work = None
 
     async def close(self):
+        self._local_wavs.clear()
         if self._probe_task:
             self._probe_task.cancel()
             await asyncio.gather(self._probe_task, return_exceptions=True)
             self._probe_task = None
         self.probe.clear()
-        if self._piper_proc:
-            await _reap(self._piper_proc)
-            self._piper_proc = None
+        if self._synth_proc:
+            await _reap(self._synth_proc)
+            self._synth_proc = None
         async with self._lock:
             await self._close_worker()
 
@@ -295,13 +318,21 @@ class VoiceRuntime:
             # The fallback writes WAV to stdout and uses the same host playback path.
             await speak_espeak(text, audio, on_started=lambda: on_started(mode))
             return mode
+        local_renderer = mode == "piper" or (mode == "sherpa" and self._synth_engine == "sherpa")
+        rendering_at = time.monotonic()
+        cache_key = (mode, voice, text) if local_renderer and len(text) <= 48 else None
+        if cache_key in self._local_wavs:
+            self._local_wavs.move_to_end(cache_key)
+            self.mod.log.info("voice.tts wav_ready engine=%s cached=true render_ms=0", mode)
+            await audio.play_wav(self._local_wavs[cache_key], kind="speech", on_started=lambda: on_started(mode))
+            return mode
         with tempfile.TemporaryDirectory(dir=self._workdir()) as tmp:
             path = Path(tmp) / "answer.wav"
-            if mode in ("sherpa", "resident"):
+            if local_renderer:
+                await self._render_local(text, path, mode)
+            elif mode in ("sherpa", "resident"):
                 await self.request("tts", external=mode == "resident", text=text,
                                    output=str(path), voice="local-huayan" if voice == "local-duck" else voice)
-            elif mode == "piper":
-                await self._piper(text, path)
             elif mode == "edge":
                 mp3 = Path(tmp) / "answer.mp3"
                 try:
@@ -327,5 +358,11 @@ class VoiceRuntime:
                               "-c:a", "pcm_s16le", str(colored)])
                 path = colored
             wav = path.read_bytes()
+            self.mod.log.info("voice.tts wav_ready engine=%s cached=false render_ms=%d",
+                              mode, round((time.monotonic() - rendering_at) * 1000))
+            if cache_key is not None and len(wav) <= 256 * 1024:
+                self._local_wavs[cache_key] = wav
+                if len(self._local_wavs) > 8:
+                    self._local_wavs.popitem(last=False)
             await audio.play_wav(wav, kind="speech", on_started=lambda: on_started(mode))
             return mode

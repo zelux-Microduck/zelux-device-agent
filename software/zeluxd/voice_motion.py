@@ -1,13 +1,12 @@
-"""Confirmed voice commands share the active driver and the existing robot.state stream."""
+"""Spoken commands share the active driver and the existing robot.state stream."""
 import asyncio
 import time
 
 from .errors import ZeluxError, denied
-from .robotd_motion import RobotdRefused
+from .robotd_motion import REST_POLICIES, RobotdRefused
 
 
 LABELS = {"forward": "前进", "ground_pick": "拾取", "roulade": "翻滚"}
-REST_POLICIES = {"walk", "stand", "sit"}
 
 
 class VoiceMotion:

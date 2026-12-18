@@ -16,6 +16,7 @@ class VoicePipeline:
         self._worker = None
         self._synth = None
         self.owner = ContextVar("voice_client", default=None)
+        self.turn_origin = ContextVar("voice_turn_origin", default=None)
         self._owners = {}
         self._ending = False
         self._cached = {}
@@ -91,7 +92,7 @@ class VoicePipeline:
         if close_runtime:
             await self.runtime.close()
 
-    def say_nowait(self, text, voice=None, owner=None):
+    def say_nowait(self, text, voice=None, owner=None, *, until_played=False):
         fut = asyncio.get_running_loop().create_future()
         if self._ending or self.mod._stop_flag.is_set():
             fut.set_result({"engine": "none", "first_ms": None, "skipped": True})
@@ -99,15 +100,15 @@ class VoicePipeline:
             fut.set_result({"engine": "error", "reason": "播报队列已满", "code": "busy"})
         else:
             self._owners[fut] = owner or self.owner.get()
-            self._queue.put_nowait((text, voice, fut))
+            self._queue.put_nowait((text, voice, time.monotonic(), self.turn_origin.get(), until_played, fut))
             if self._worker is None or self._worker.done():
                 self._worker = asyncio.create_task(self._worker_loop())
         return fut
 
-    async def say(self, text, wait=2.5, voice=None, owner=None):
+    async def say(self, text, wait=2.5, voice=None, owner=None, *, until_played=False):
         if not text.strip():
             return {"engine": "none", "first_ms": None}
-        fut = self.say_nowait(text, voice, owner)
+        fut = self.say_nowait(text, voice, owner, until_played=until_played)
         try:
             return await asyncio.wait_for(asyncio.shield(fut), timeout=wait)
         except TimeoutError:
@@ -115,7 +116,7 @@ class VoicePipeline:
 
     async def _worker_loop(self):
         while True:
-            text, voice, fut = await self._queue.get()
+            text, voice, queued, origin, until_played, fut = await self._queue.get()
             self._synth = fut
             started = time.monotonic()
             def resolve(result):
@@ -128,12 +129,20 @@ class VoicePipeline:
                     continue
                 voice = voice or self.mod.cfg.get("voice_id", "local-huayan")
                 mode = self.runtime.capabilities(voice)["tts"]["mode"]
+                playback = {}
                 def on_started(engine):
-                    resolve({"engine": engine, "first_ms": round((time.monotonic()-started)*1000),
-                             "requested_voice": voice, "fallback": voice.startswith("edge-") and
-                             engine not in ("resident", "edge")})
+                    turn_ms = round((time.perf_counter() - origin) * 1000) if origin is not None else None
+                    self.mod.log.info("voice.playback started engine=%s queue_ms=%d render_to_start_ms=%d turn_to_audio_ms=%s",
+                                      engine, round((started-queued)*1000), round((time.monotonic()-started)*1000), turn_ms)
+                    playback.update(engine=engine, first_ms=round((time.monotonic()-started)*1000),
+                                    requested_voice=voice, fallback=voice.startswith("edge-") and
+                                    engine not in ("resident", "edge"))
+                    if until_played:
+                        playback["turn_to_audio_ms"] = turn_ms
+                    else:
+                        resolve(playback)
                 engine = await self.runtime.speak(self.capture.audio, text, mode, voice, on_started)
-                resolve({"engine": engine, "first_ms": None})
+                resolve(playback or {"engine": engine, "first_ms": None})
             except asyncio.CancelledError:
                 resolve({"engine": "none", "first_ms": None, "skipped": True})
                 raise

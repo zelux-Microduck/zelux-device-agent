@@ -8,6 +8,7 @@ MIN_DRIVE_API = 48
 DRIVE_CONFIRM_TIMEOUT_S = 1.5
 PARK_CONFIRM_TIMEOUT_S = 5.0
 DRIVE_POLL_INTERVAL_S = 0.05
+REST_POLICIES = frozenset({"walk", "stand", "sit"})
 
 
 class RobotdRefused(RuntimeError):

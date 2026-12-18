@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass, field
@@ -72,15 +73,35 @@ def _ms(t0: float) -> int:
     return int((time.perf_counter() - t0) * 1000)
 
 
+def _command_words(text: str, wake_keyword: str = "") -> str:
+    separators = " \t\r\n。！？!?，,.、：:"
+    words = text.strip(separators)
+    if wake_keyword:
+        # The board ASR also renders the complete address as “小亚小鸭”.
+        if wake_keyword == "小鸭小鸭":
+            words = re.sub(r"^小亚(?=[\s，,、。]*小鸭)", "小鸭", words, count=1)
+        # KWS may consume one copy of a repeated name; ASR may punctuate between copies.
+        half = len(wake_keyword) // 2
+        unit = wake_keyword[:half]
+        if unit and unit + unit == wake_keyword:
+            words = words.removeprefix(unit).lstrip(separators)
+            words = words.removeprefix(unit).lstrip(separators)
+        else:
+            words = words.removeprefix(wake_keyword).lstrip(separators)
+    return words.removeprefix("请").strip().removeprefix("帮我").strip().removesuffix("吧").strip()
+
+
 def _looks_json(text: str) -> bool:
     head = text.lstrip()
     return head.startswith("{") or head.startswith("```") or head.startswith("[")
 
 
-def _split_sentence(buf: str) -> tuple[str, str]:
+def _split_sentence(buf: str, *, first: bool = False) -> tuple[str, str]:
     """切一句能读的话。太短不切（避免把"好的"单独送 TTS，白白多一次合成）。"""
     for i, ch in enumerate(buf):
-        if ch in _SENT_END and i >= 3:
+        if ch in _SENT_END and (i >= 3 or (first and buf[:i].strip())):
+            return buf[: i + 1], buf[i + 1:]
+        if first and i >= 5 and ch == "，":
             return buf[: i + 1], buf[i + 1:]
     if len(buf) >= 28:
         cut = max(buf.rfind("，"), buf.rfind(","), buf.rfind("、"))
@@ -584,8 +605,18 @@ class SkillManager:
     def forget(self, sid: str) -> None:
         self.skills.pop(sid, None)
 
+    def addressed_motion(self, text: str) -> bool:
+        # Pre-wake audio is eligible only for an addressed, complete motion
+        # command. A bare wake word, arbitrary conversation or a model guess
+        # must leave the microphone waiting for the normal question.
+        keyword = self.mod.cfg.get("wake_keyword", "小鸭小鸭")
+        if _command_words(text, keyword) == _command_words(text):
+            return False
+        route = self.match(text, spoken=True)
+        return bool(route and "motion" in route.skill.permissions)
+
     # ---------------- 匹配 ----------------
-    def match(self, text: str) -> Route | None:
+    def match(self, text: str, *, spoken=False) -> Route | None:
         """priority 高的先来；同一技能内按 triggers 书写顺序。
 
         为什么按 priority 排而不是按命中长度：动作类（"坐下"）必须压过
@@ -593,9 +624,11 @@ class SkillManager:
         """
         if not text:
             return None
+        command = _command_words(text, self.mod.cfg.get("wake_keyword", "小鸭小鸭")) if spoken else text
         for skill in sorted(self.enabled, key=lambda s: (-s.priority, s.id)):
+            whole_command = spoken and "motion" in skill.permissions
             for pat in skill.triggers:
-                m = pat.search(text)
+                m = pat.fullmatch(command) if whole_command else pat.search(text)
                 if not m:
                     continue
                 args, missing = _extract_args(skill, m, text)
@@ -662,6 +695,14 @@ class LLMClient:
             "stream": bool(stream),
             "max_tokens": int(max_tokens or self.cfg.get("max_tokens") or 320),
         }
+        # These Bailian endpoints and this model support the non-thinking switch.
+        # Scope it to streamed chat so other providers and vision retain their contract.
+        if (stream and self.cfg.get("model_mode") == "cloud" and body["model"] == "qwen3.8-flash"
+                and urllib.parse.urlsplit(self.cfg.get("base_url", "")).hostname in {
+                    "token-plan.cn-beijing.maas.aliyuncs.com", "dashscope.aliyuncs.com",
+                    "dashscope-intl.aliyuncs.com"}):
+            body["enable_thinking"] = False
+            body["max_tokens"] = min(body["max_tokens"], 64)
         return body
 
     @staticmethod
@@ -940,6 +981,7 @@ class Module(BaseModule):
             self.save_store(self.cfg)
         self._history = {}
         self._pending_actions = {}
+        self._announcing_motion = None
         self.voice_motion = VoiceMotion(self)
         self._local_models = []
         self._cloud_verified = None
@@ -1508,9 +1550,13 @@ class Module(BaseModule):
 
     @staticmethod
     def is_stop_phrase(text):
-        return str(text).strip(" \t\r\n。！？!?，,.") in ("停下", "别动", "停住", "不许动")
+        return _command_words(str(text)) in ("停下", "别动", "停住", "不许动")
 
     async def _voice_stop(self):
+        notice = self._announcing_motion
+        if notice is not None:
+            self.pipeline.interrupt_speech({self._turn_tasks[notice]})
+            notice.cancel()
         active = self.voice_motion.status
         if active:
             active["stop_requested"] = True
@@ -1522,6 +1568,8 @@ class Module(BaseModule):
             await self.do_stop_motion(strict=True)
         except Exception:
             return {"speech": "停车指令未收到主控确认。", "data": {"action": "stop", "status": "unknown"}}
+        if notice is not None:
+            return {"speech": "动作已取消，已请求速度归零。", "data": {"action": "stop", "status": "stop_acknowledged"}}
         return {"speech": ("已请求速度归零。" if active and active["action"] == "forward"
                            else "已请求速度归零。已启动的模型动作可能仍在继续。"),
                 "data": {"action": "stop", "status": "stop_acknowledged"}}
@@ -1569,12 +1617,18 @@ class Module(BaseModule):
         task = asyncio.current_task()
         self._turn_tasks[task] = conversation
         token = self.pipeline.owner.set(conversation)
+        origin = self.pipeline.turn_origin.set(t0 if t0 is not None else _now())
         try:
-            if self.is_stop_phrase(text):
-                route = self.registry.match(text.strip())
+            command = _command_words(text, self.cfg.get("wake_keyword", "小鸭小鸭")) if source == "voice" else text
+            if self.is_stop_phrase(command):
+                route = self.registry.match(command.strip())
                 if route and route.skill.id == "robot_action":
                     self._turn += 1
-                    return await self._turn_skill(route, text, t0 or _now(), asr_ms, self._turn, source)
+                    return await self._turn_skill(route, command, t0 or _now(), asr_ms, self._turn, source)
+            if source == "voice" and self._turn_lock.locked():
+                route = self.registry.match(text, spoken=True)
+                if route and "motion" in route.skill.permissions:
+                    raise ZeluxError("上一轮还在处理，动作未排队。", "busy")
             async with self._turn_lock:
                 history = self._history.setdefault(conversation, [])
                 reply = await self._handle_text(text, source, t0, asr_ms, history)
@@ -1591,6 +1645,7 @@ class Module(BaseModule):
             raise
         finally:
             self.pipeline.owner.reset(token)
+            self.pipeline.turn_origin.reset(origin)
             self._interrupted.discard(task)
             self._turn_tasks.pop(task, None)
 
@@ -1628,7 +1683,9 @@ class Module(BaseModule):
         pending = self._pending_actions.pop(owner, None)
         intent = re.sub(r"[\s。！？!?，,.]", "", text)
         if intent in ("确认执行", "确认", "执行吧", "取消", "不要", "算了"):
-            if not pending or pending[0] < _now():
+            if source == "voice" and intent in ("确认执行", "确认", "执行吧"):
+                speech = "请直接说要做的动作。"
+            elif not pending or pending[0] < _now():
                 speech = "当前没有待确认的动作。"
             elif intent in ("取消", "不要", "算了"):
                 speech = "好的，动作已取消。"
@@ -1650,14 +1707,8 @@ class Module(BaseModule):
             self.emit("ai.reply", {"text": speech, "source": "dialog"})
             return {"ok": True, "speech": speech, "source": "dialog"}
 
-        if pending and self.pipeline.capture.owner == "@wake" and self.pipeline.capture.session == owner:
-            speech = "没听清确认口令，动作已取消。"
-            await self.pipeline.say(speech)
-            self.emit("ai.reply", {"text": speech, "source": "confirmation"})
-            return {"ok": True, "speech": speech, "source": "confirmation"}
-
         try:
-            route = self.registry.match(text)
+            route = self.registry.match(text, spoken=source == "voice")
         except Exception:
             self.log.exception("技能匹配炸了（不该发生）")
             route = None
@@ -1676,15 +1727,17 @@ class Module(BaseModule):
         elif route.missing:
             result = {"speech": route.question, "data": None, "skill": skill.id, "ask": True}
         else:
-            result = await self._run_skill(skill, text, route.args, confirmed, control)
+            command = route.matched if source == "voice" else None
+            result = await self._run_skill(skill, text, route.args, confirmed, control, spoken_command=command)
         skill_ms = _ms(t_skill)
 
         speech = str(result.get("speech") or "").strip() or "嗯，我没得出答案。"
-        started = {} if result.get("silent") else await self.pipeline.say(speech)
-        t_tts = _ms(t0)
+        started = result.get("announcement", {}) if result.get("silent") else await self.pipeline.say(speech)
+        total = _ms(t0)
+        t_tts = result.get("announced_ms", total)
 
         bd = {"asr": int(asr_ms), "skill": skill_ms, "llm_first": 0,
-              "tts_first": t_tts, "total": t_tts, "budget": BUDGET_MS}
+              "tts_first": t_tts, "total": total, "budget": BUDGET_MS}
         self._finish_turn(bd, speech, source=f"skill:{skill.id}", turn=turn,
                           detail=f"技能 {skill.id}{'（缺参数）' if result.get('ask') else ''}",
                           engine=started.get("engine"))
@@ -1713,13 +1766,53 @@ class Module(BaseModule):
             return "无法确认机器人安全状态，动作已取消。"
         return ""
 
-    async def _run_skill(self, skill: Skill, text: str, args: dict, confirmed=False, control=None) -> dict:
+    async def _spoken_motion(self, skill, command, args):
+        action = skill.motion_intent(command, args) if skill.motion_intent else None
+        if action and action not in MOTION_LABELS:
+            raise denied("当前后台不支持这个语音动作")
+        self._announcing_motion = asyncio.current_task()
+        try:
+            stamp = self.voice_motion.pad.voice_control_stamp()
+            if reason := await self._motion_blocker():
+                raise denied(reason)
+            if action:
+                await self.voice_motion.prepare(action, stamp)
+
+            phrase = {"forward": "我往前走", "ground_pick": "我来捡东西", "roulade": "我翻个跟头"}.get(action, command)
+            announcement = await self.pipeline.say(f"好，{phrase}。", wait=None, until_played=True)
+            if announcement.get("first_ms") is None and not (
+                    self.config.mode == "sim" and announcement.get("engine") == "hal"):
+                raise denied("动作提示未能播完，动作已取消。")
+            announced_ms = announcement.get("turn_to_audio_ms")
+            if announced_ms is None:
+                announced_ms = _ms(self.pipeline.turn_origin.get())
+            if self.registry.get(skill.id) is not skill or not skill.enabled:
+                raise denied("动作技能已变更，动作已取消。")
+            if reason := await self._motion_blocker():
+                raise denied(reason)
+            self.voice_motion.check_control(stamp)
+            if action:
+                await self.voice_motion.prepare(action, stamp)
+        finally:
+            self._announcing_motion = None
+        result = await self._dispatch_skill(skill, command, args, action, stamp)
+        data = result.get("data")
+        status = data.get("status") if isinstance(data, dict) else None
+        if not result.get("error") and status in (None, "completed", "stop_acknowledged"):
+            result["silent"] = True
+        result.update(announcement=announcement, announced_ms=announced_ms)
+        return result
+
+    async def _run_skill(self, skill: Skill, text: str, args: dict, confirmed=False, control=None,
+                         *, spoken_command=None) -> dict:
         """单独 try：一个技能炸了不影响别的技能，也不影响这一轮回话。"""
         t0 = _now()
         try:
             if "motion" in skill.permissions:
                 if skill.id == "robot_action" and self.is_stop_phrase(text):
                     return await self._voice_stop()
+                if spoken_command is not None:
+                    return await self._spoken_motion(skill, spoken_command, args)
                 action = skill.motion_intent(text, args) if skill.motion_intent else None
                 if action is not None:
                     if action not in MOTION_LABELS:
@@ -1731,22 +1824,15 @@ class Module(BaseModule):
                     if confirmed:
                         if control != (action, stamp):
                             raise denied("驾驶控制或动作已变化，请重新发起动作")
-                        skill.calls += 1
-                        return await self.voice_motion.execute(action, stamp)
+                        return await self._dispatch_skill(skill, text, args, action, stamp)
                     control = (action, stamp)
                 if not confirmed:
                     owner = self._turn_tasks[asyncio.current_task()]
                     self._pending_actions[owner] = (_now() + 30, Route(skill, dict(args), text), text, control)
                     description = MOTION_LABELS[action] if action else text[:40]
-                    instruction = "请说确认执行。"
-                    if self.pipeline.capture.owner == "@wake" and self.pipeline.capture.session == owner:
-                        instruction = "确认请说「确认执行」。听到滴声再回答。"
-                    return {"speech": f"准备执行「{description}」，{instruction}",
+                    return {"speech": f"准备执行「{description}」，请输入确认执行。",
                             "data": {"confirmation_required": True, **({"action": action} if action else {})}}
-            out = await asyncio.wait_for(
-                asyncio.to_thread(self._call_handler, skill, text, args), timeout=SKILL_TIMEOUT)
-            skill.last_error = None
-            return out
+            return await self._dispatch_skill(skill, text, args)
         except asyncio.TimeoutError:
             skill.last_error = f"超时 {SKILL_TIMEOUT}s"
             self.log.warning("技能 %s 超时（%.1fs）", skill.id, SKILL_TIMEOUT)
@@ -1760,6 +1846,14 @@ class Module(BaseModule):
             self.log.exception("技能 %s 出错（%.0f ms）", skill.id, _ms(t0))
             return {"speech": f"{skill.name}出错了，我记下来了，等会儿再试", "data": None,
                     "skill": skill.id, "error": "failed"}
+
+    async def _dispatch_skill(self, skill, text, args, action=None, stamp=None):
+        if action is not None:
+            skill.calls += 1
+            return await self.voice_motion.execute(action, stamp)
+        out = await asyncio.wait_for(asyncio.to_thread(self._call_handler, skill, text, args), timeout=SKILL_TIMEOUT)
+        skill.last_error = None
+        return out
 
     def _call_handler(self, skill: Skill, text: str, args: dict) -> dict:
         if skill.handler is None:
@@ -1841,7 +1935,7 @@ class Module(BaseModule):
             buf += delta
             self.emit("ai.delta", {"text": delta, **route})
             if not head_decided:
-                if len(buf.strip()) < 4:
+                if len(buf.strip()) < 4 and not buf.rstrip().endswith(tuple(_SENT_END)):
                     return
                 head_decided = True
                 speak_head = not _looks_json(buf)
@@ -1850,7 +1944,7 @@ class Module(BaseModule):
             if not speak_head:
                 return
             while True:
-                piece, rest = _split_sentence(buf)
+                piece, rest = _split_sentence(buf, first=not spoken)
                 if not piece:
                     break
                 buf = rest
@@ -1891,17 +1985,26 @@ class Module(BaseModule):
             if skill and skill.enabled:
                 args = (obj or {}).get("args") or {}
                 if isinstance(args, dict):
-                    result = await self._run_skill(skill, text, args)
+                    skill_started = _now()
+                    unmatched = source == "voice" and "motion" in skill.permissions
+                    if unmatched:
+                        result = {"speech": "这句没匹配到动作，请再说一次。",
+                                  "data": {"status": "unmatched_command"}}
+                    else:
+                        result = await self._run_skill(skill, text, args)
+                    skill_ms = _ms(skill_started)
                     speech = str(result.get("speech") or "").strip()
                     if speech:
                         started = await self.pipeline.say(speech)
-                        bd = {"asr": int(asr_ms), "skill": _ms(t0), "llm_first": out["first_ms"],
+                        bd = {"asr": int(asr_ms), "skill": skill_ms, "llm_first": out["first_ms"],
                               "tts_first": _ms(t0), "total": _ms(t0), "budget": BUDGET_MS}
-                        self._finish_turn(bd, speech, source=f"skill:{skill.id}", turn=turn,
-                                          detail="大模型挑了个技能", engine=started.get("engine"))
-                        self.emit("ai.reply", {"text": speech, "source": "skill", **route,
+                        reply_source = "motion_unmatched" if unmatched else "skill"
+                        self._finish_turn(bd, speech, source=reply_source if unmatched else f"skill:{skill.id}",
+                                          turn=turn, detail="语音口令未匹配" if unmatched else "大模型挑了个技能",
+                                          engine=started.get("engine"))
+                        self.emit("ai.reply", {"text": speech, "source": reply_source, **route,
                                                "skill": skill.id, "data": result.get("data")})
-                        return {"ok": True, "speech": speech, "source": "skill",
+                        return {"ok": True, "speech": speech, "source": reply_source,
                                 "skill": skill.id, "data": result.get("data"), "latency": bd, **route}
 
         if speak_head:
@@ -1935,10 +2038,10 @@ class Module(BaseModule):
     def _system_prompt(self) -> str:
         """技能清单只给 id + 名字 + 一句话 + 参数名：prompt 越短首字越快。"""
         base = str(self.cfg.get("system_prompt") or DEFAULT_SYSTEM) + voice_settings.STYLES[self.cfg["voice_style"]]
-        lines = [base]
+        lines = [base, "普通问答先用不超过12个汉字直接给出结论，以句号收尾。需要时再补一句，整段尽量在40字以内。"]
         skills = self.registry.enabled
         if not skills:
-            return base
+            return "\n".join(lines)
         lines.append("需要实时数据或动作时，只输出一行 JSON：{\"skill\":\"<id>\",\"args\":{...}}，不要加别的字。")
         lines.append("可用技能：")
         for s in sorted(skills, key=lambda x: -x.priority)[:16]:

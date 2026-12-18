@@ -101,12 +101,23 @@ class Capture:
         self.ready = self.loop.create_future()
         self.thread = threading.Thread(target=self.run, name="zelux-audio-capture", daemon=True)
 
-    def add(self, sub):
+    def add(self, sub, handoff=None):
         with self.lock:
             if self.stopping.is_set():
                 raise ZeluxError("录音设备正在恢复，请再试", "unavailable")
             if len(self.subscribers) >= 32:
                 raise ZeluxError("录音订阅已满", "busy")
+            if handoff is not None:
+                previous, last_seq = handoff
+                if previous not in self.subscribers or previous.mode != sub.mode:
+                    raise ZeluxError("录音源已切换，请重说", "overrun")
+                with previous.lock:
+                    if previous.error is not None:
+                        raise previous.error
+                    for expected, (seq, pcm) in enumerate(previous.frames, last_seq + 1):
+                        if seq != expected:
+                            raise ZeluxError("唤醒到录音期间丢帧，请重说", "overrun")
+                        sub.put(seq, pcm)
             self.subscribers.add(sub)
 
     def remove(self, sub):
@@ -161,11 +172,12 @@ class Capture:
                     seq += 1  # wake and other observers see a discontinuity
                     clock = time.monotonic()
                     continue
-                with self.lock:
-                    listeners = tuple(self.subscribers)
                 mono = converter.convert(data)
-                for sub in listeners:
-                    sub.put(seq, data if sub.mode == "native" else mono)
+                # Adding a strict subscriber and replaying the monitor backlog must
+                # see the same publication boundary as this frame.
+                with self.lock:
+                    for sub in self.subscribers:
+                        sub.put(seq, data if sub.mode == "native" else mono)
                 seq += 1
                 # On a real hardware PCM, readi/wait already follows the
                 # ADC clock. Always drain queued hardware periods immediately.

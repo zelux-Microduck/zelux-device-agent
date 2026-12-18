@@ -70,6 +70,49 @@ def _speech_threshold(background):
     return min(1500, max(110, noise * 1.6))
 
 
+class _WakeHandoff:
+    def __init__(self, subscriber, seq, recent):
+        self.source = (subscriber, seq)
+        self.audio = bytearray(recent)
+        self.text = ""
+        self.asr_ms = 0
+        self.separate_question = False
+
+    async def resolve_motion(self, pipe, text):
+        if self.text or self.separate_question or not text:
+            return text
+        route = pipe.mod.registry.match(text, spoken=True)
+        if not route or "motion" not in route.skill.permissions:
+            return text
+        # A cropped “前进” can be the end of “小鸭小鸭不要前进”. The close
+        # first turn may authorize motion only from the complete recording.
+        if self.audio and await self.recognize_motion(pipe, bytes(self.audio)):
+            return self.text
+        return None
+
+    async def recognize_motion(self, pipe, pcm):
+        if pipe.capabilities()["asr"]["mode"] != "sherpa":
+            return False
+        # VAD waits for 550 ms of quiet to end a turn. Sherpa needs less
+        # trailing silence. Preserve the beginning, internal pauses, and
+        # 160 ms after the last audible frame, including quiet final syllables.
+        end = len(pcm)
+        while end >= 640 and len(pcm) - end < 17600 and ac_rms(pcm[end-640:end]) < 90:
+            end -= 640
+        started = time.perf_counter()
+        try:
+            text = await pipe.runtime.recognize(pcm[:end + 5120], "sherpa")
+        except (ZeluxError, OSError, TimeoutError):
+            # The normal post-wake microphone stays open for a later question.
+            pipe.mod.log.info("voice.wake joined_asr=unavailable")
+            return False
+        if not pipe.mod.registry.addressed_motion(text):
+            return False
+        self.text = text
+        self.asr_ms = round((time.perf_counter() - started) * 1000)
+        return True
+
+
 class VoiceCapture:
     def __init__(self, pipe):
         self.pipe = pipe
@@ -117,7 +160,7 @@ class VoiceCapture:
             self.pipe.interrupt_speech({owner})
             await asyncio.gather(self.task, return_exceptions=True)
 
-    def command(self, on, owner, request_id, cancel=False, *, capture_ready=None):
+    def command(self, on, owner, request_id, cancel=False, *, capture_ready=None, handoff=None):
         if request_id is not None and (not isinstance(request_id, str)
                                        or not re.fullmatch(r"[\w.-]{1,96}", request_id)):
             raise ZeluxError("录音标识无效", "invalid")
@@ -155,7 +198,7 @@ class VoiceCapture:
         self.phase = "listening" if self.listening else "wake_feedback"
         self.finish = False
         self.audio.set_dialog_active(True)
-        self.task = asyncio.create_task(self._dialog(session, owner, capture_ready))
+        self.task = asyncio.create_task(self._dialog(session, owner, capture_ready, handoff))
         self.task.add_done_callback(lambda task: self._released(task, session, owner))
         return {"accepted": True, "listening": True, "session_id": session}
 
@@ -170,7 +213,7 @@ class VoiceCapture:
             if self.audio:
                 self.audio.set_dialog_active(False)
 
-    async def _listen_cue(self, sub, *, confirmation):
+    async def _wake_feedback(self, sub):
         started = asyncio.Event()
         async def play():
             try:
@@ -209,27 +252,26 @@ class VoiceCapture:
         finally:
             cue.cancel()
             await asyncio.gather(cue, return_exceptions=True)
-        self.mod.log.info("voice.%s feedback=%s elapsed_ms=%d", "confirmation" if confirmation else "wake",
-                          result, round((loop.time() - began) * 1000))
+        self.mod.log.info("voice.wake feedback=%s elapsed_ms=%d", result, round((loop.time() - began) * 1000))
         if not self.finish:
             self.phase, self.listening = "listening", True
-            if not confirmation:
-                self.mod.emit("ai.wake_ready", {"session_id": self.session, "cue": result})
+            self.mod.emit("ai.wake_ready", {"session_id": self.session, "cue": result})
         return pending, started.is_set()
 
-    async def _utterance(self, automatic, capture_ready=None, *, after_wake=False, confirmation=False):
+    async def _utterance(self, automatic, capture_ready=None, *, after_wake=False, handoff=None):
         buf = bytearray()
         before = deque(maxlen=12)
         quiet, voiced = 0, False
         wake_prefix = bytearray() if after_wake else None
         onset = bytearray()
         overlap = 0
-        async with self.audio.capture(mode="mono", strict=True) as sub:
+        candidate = handoff
+        candidate_quiet = 0
+        options = {"handoff": handoff.source} if handoff is not None else {}
+        async with self.audio.capture(mode="mono", strict=True, **options) as sub:
             if capture_ready is not None:
                 capture_ready.set()
-            pending, cue_started = deque(), False
-            if after_wake or confirmation:
-                pending, cue_started = await self._listen_cue(sub, confirmation=confirmation)
+            pending, cue_started = await self._wake_feedback(sub) if after_wake else (deque(), False)
             until = time.monotonic() + (7 if automatic else 30)
             while not self.finish and time.monotonic() < until:
                 try:
@@ -245,6 +287,23 @@ class VoiceCapture:
                     buf.extend(frame)
                     continue
                 active = ac_rms(frame) >= self._wake_threshold
+                if candidate is not None:
+                    candidate.audio.extend(frame)
+                    candidate_quiet = 0 if active else candidate_quiet + len(frame)
+                    # Short speech can end while KWS computes the hit or during
+                    # the cue. At the same 550 ms endpoint as normal VAD, try
+                    # the complete local utterance once, including its address.
+                    if len(candidate.audio) > 112000:  # max 3.5 s mono S16
+                        candidate.audio.clear()
+                        candidate = None
+                    elif not voiced and candidate_quiet >= 17600:
+                        pcm = bytes(candidate.audio)
+                        if await candidate.recognize_motion(self.pipe, pcm) and not self.finish:
+                            self.mod.log.info("voice.wake joined_command=captured audio_ms=%d", len(pcm) // 32)
+                            return pcm
+                        candidate.separate_question = True
+                        candidate.audio.clear()
+                        candidate = None
                 if during_cue:
                     overlap = overlap + len(frame) if active else 0
                 if wake_prefix is not None and past_cue and overlap >= 1920:
@@ -297,65 +356,63 @@ class VoiceCapture:
                     break
         return bytes(buf)
 
-    async def _missed_confirmation(self, session):
-        self.mod.forget_conversation(session)
-        message = "没有听到确认，动作已取消。"
-        self.mod.emit("ai.reply", {"text": message, "source": "confirmation"})
-        await self.pipe.say(message, owner=session)
-        await self.pipe.wait_silent()
-
-    async def _dialog(self, session, owner, capture_ready):
+    async def _dialog(self, session, owner, capture_ready, handoff=None):
         automatic = owner == "@wake"
-        confirmation = False
         try:
-            # Reserve a reply to a proposal made on the last normal turn.
-            for turn in range(7 if automatic else 1):
+            for turn in range(6 if automatic else 1):
                 first = automatic and turn == 0
                 self.listening = not first
                 self.phase = "wake_feedback" if first else "listening"
                 recorded_at = time.monotonic()
-                pcm = await self._utterance(automatic, capture_ready, after_wake=first, confirmation=confirmation)
+                early = handoff if first else None
+                pcm = await self._utterance(automatic, capture_ready, after_wake=first, handoff=early)
                 if automatic:
                     self.mod.log.info("voice.wake %s=%s turn=%d elapsed_ms=%d audio_ms=%d",
-                                      "first_turn" if first else "confirmation" if confirmation else "followup",
+                                      "first_turn" if first else "followup",
                                       "captured" if pcm else "idle", turn + 1, round((time.monotonic()-recorded_at)*1000),
                                       len(pcm) // 32)
                 capture_ready = None
                 self.listening = False
                 self.phase = "processing"
                 if len(pcm) < 2560:
-                    if confirmation:
-                        await self._missed_confirmation(session)
-                    elif not automatic:
+                    if not automatic:
                         self.mod.emit("ai.error", {"error": "录音太短，请按住重说。", "session_id": session})
                     return
                 started = time.perf_counter()
                 mode = self.pipe.capabilities()["asr"]["mode"]
-                if mode == "cloud":
+                if early and early.text:
+                    text = early.text
+                    started -= early.asr_ms / 1000
+                elif mode == "cloud":
                     text = await asyncio.to_thread(self.pipe._cloud_asr, pcm)
                 else:
                     text = await self.pipe.runtime.recognize(pcm, mode)
+                if early:
+                    text = await early.resolve_motion(self.pipe, text)
+                    early.audio.clear()
+                    if text is None:
+                        speech = "这句没有匹配到完整动作。"
+                        self.mod.log.info("voice.wake joined_command=unmatched")
+                        await self.pipe.say(speech, owner=session)
+                        self.mod.emit("ai.reply", {"text": speech, "source": "motion_unmatched",
+                                                   "data": {"status": "unmatched_command"}})
+                        await self.pipe.wait_silent()
+                        if self.finish:
+                            return
+                        continue
                 if automatic:
                     self.mod.log.info("voice.wake asr=%s elapsed_ms=%d", "nonempty" if text else "empty",
                                       round((time.perf_counter()-started)*1000))
                 self.mod.emit("ai.asr_final", {"text": text, "session_id": session})
                 if not text:
-                    if confirmation:
-                        await self._missed_confirmation(session)
-                    else:
-                        self.mod.emit("ai.error", {"error": "没听清，请重说。", "session_id": session})
+                    self.mod.emit("ai.error", {"error": "没听清，请重说。", "session_id": session})
                     return
-                reply = await self.mod.handle_text(text, source="voice", conversation=session if automatic else owner,
-                                                   t0=started, asr_ms=round((time.perf_counter()-started)*1000))
+                await self.mod.handle_text(text, source="voice", conversation=session if automatic else owner,
+                                           t0=started, asr_ms=round((time.perf_counter()-started)*1000))
                 await self.pipe.wait_silent()
                 if not automatic or self.finish or any(word in text for word in ("再见", "退出对话", "结束对话")):
                     return
-                data = reply.get("data")
-                confirmation = isinstance(data, dict) and data.get("confirmation_required") is True
-                if not confirmation:
-                    if turn >= 5:
-                        return
-                    await asyncio.sleep(0.25)
+                await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -373,10 +430,10 @@ class VoiceCapture:
         if enabled and (not self.monitor or self.monitor.done()):
             self.monitor = asyncio.create_task(self._monitor())
 
-    async def _start_wake_dialog(self):
+    async def _start_wake_dialog(self, handoff=None):
         # Keep the KWS subscription until the strict subscriber shares the same open PCM.
         ready = asyncio.Event()
-        self.command(True, "@wake", uuid.uuid4().hex, capture_ready=ready)
+        self.command(True, "@wake", uuid.uuid4().hex, capture_ready=ready, handoff=handoff)
         dialog = self.task
         dialog.add_done_callback(lambda _: ready.set())  # acquisition failed or was cancelled
         try:
@@ -400,16 +457,19 @@ class VoiceCapture:
                 async with self.audio.capture(mode="mono", strict=False) as sub:
                     self._monitoring = asyncio.current_task()
                     background = deque(maxlen=40)
+                    recent = deque(maxlen=24)  # up to 1.92 s of 80 ms KWS input
                     last = None
                     buf = bytearray()
                     while not self.session:
                         seq, chunk = await sub.read_frame()
                         if self.pipe.speech_pending or self.mod._turn_tasks:
                             buf.clear()
+                            recent.clear()
                             background.clear()
                             self._reset_wake = True
                             continue
                         if last is None or seq != last + 1:
+                            recent.clear()
                             buf.clear()
                             background.clear()
                             self._reset_wake = True
@@ -422,7 +482,9 @@ class VoiceCapture:
                             background.append(ac_rms(buf))
                         else:
                             background.clear()
-                        hit = await self.pipe.runtime.wake(bytes(buf), label, self._reset_wake, mode)
+                        batch = bytes(buf)
+                        recent.append(batch)
+                        hit = await self.pipe.runtime.wake(batch, label, self._reset_wake, mode)
                         buf.clear()
                         self._reset_wake = False
                         if (hit and not self.session and not self.pipe.speech_pending and not self.mod._turn_tasks and
@@ -432,7 +494,9 @@ class VoiceCapture:
                                                     else _DEFAULT_SPEECH_RMS)
                             self.mod.log.info("voice.wake detected speech_threshold=%.0f", self._wake_threshold)
                             self.mod.emit("ai.wake", {"label": label})
-                            await self._start_wake_dialog()
+                            handoff = (_WakeHandoff(sub, seq, b"".join(recent))
+                                       if caps["asr"]["mode"] == "sherpa" else None)
+                            await self._start_wake_dialog(handoff)
                             break
             except asyncio.CancelledError:
                 raise

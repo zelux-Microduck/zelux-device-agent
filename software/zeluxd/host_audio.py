@@ -110,7 +110,7 @@ class HostAudio:
                     self._errors.pop("capture", None)
 
     @asynccontextmanager
-    async def capture(self, mode="mono", strict=True):
+    async def capture(self, mode="mono", strict=True, *, handoff=None):
         if mode not in ("native", "mono"):
             raise ZeluxError("未知录音格式", "invalid")
         sub = Subscription(mode, strict)
@@ -124,11 +124,13 @@ class HostAudio:
                     await self._retire_capture(cap, "录音已中断")
                     cap = None
                 if cap is None:
+                    if handoff is not None:
+                        raise ZeluxError("唤醒后录音源已断开，请重说", "overrun")
                     route = await self._route("capture")
                     cap = self._capture = Capture(route, self._factory, sub, self._report)
                     cap.thread.start()
                 else:
-                    cap.add(sub)
+                    cap.add(sub, handoff)
                 await asyncio.wait_for(asyncio.shield(cap.ready), 2.0)
                 sub.rate = cap.route.rate if mode == "native" else 16000
                 sub.channels = cap.route.channels if mode == "native" else 1

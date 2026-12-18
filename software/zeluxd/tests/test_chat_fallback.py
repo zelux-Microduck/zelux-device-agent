@@ -72,6 +72,26 @@ class ChatFallbackTest(unittest.IsolatedAsyncioTestCase):
     def paths(self):
         return [path for path, _, _ in self.requests]
 
+    def test_bailian_chat_limits_apply_only_to_supported_cloud_stream(self):
+        self.mod._op_config({"base_url": "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                             "model": "qwen3.8-flash"})
+        cfg = self.mod.llm
+        body = cfg._body([], True)
+        self.assertIs(body["enable_thinking"], False)
+        self.assertEqual(body["max_tokens"], 64)
+        self.assertEqual(cfg._body([], True, max_tokens=15)["max_tokens"], 15)
+        self.assertNotIn("enable_thinking", cfg._body([], False))
+        self.assertNotIn("enable_thinking", cfg._body([], True, model="other"))
+        self.assertNotIn("enable_thinking", self.mod._local_llm._body([], True))
+        self.mod._op_config({"base_url": "https://example.com/v1"})
+        self.assertNotIn("enable_thinking", cfg._body([], True))
+
+    async def test_one_word_conclusion_is_spoken_before_next_sentence(self):
+        self.cloud = stream("蓝色。阳光在大气中散射。")
+        answer = await self.chat("晴天的天空是什么颜色？")
+        self.assertEqual([c.args[0] for c in self.say.await_args_list], ["蓝色。", "阳光在大气中散射。"])
+        self.assertEqual(answer["speech"], "蓝色。阳光在大气中散射。")
+
     async def chat(self, text="讲个故事", owner="alice"):
         return await self.mod.cmd("chat", {"text": text, "_client_session": owner})
 
@@ -268,6 +288,21 @@ class ChatFallbackTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.paths(), ["/cloud/chat/completions", "/local/models", "/local/chat/completions"])
         self.assertEqual(sum(call.args[0] == "好，我坐下。" for call in self.say.await_args_list), 1)
 
+    async def test_a_model_cannot_dispatch_motion_from_spoken_chat_or_negation(self):
+        self.enable()
+        driving_fixture(self.mod)
+        self.local = stream('{"skill":"robot_action","args":{"action":"roulade"}}')
+        self.hal.robot_skill = AsyncMock()
+        for phrase in ("小鸭小鸭，不要往前走", "怎么翻个跟头？", "讲一个捡东西的故事"):
+            reply = await self.mod.handle_text(phrase, source="voice")
+            self.assertEqual(reply["model_route"], "local_fallback")
+            self.assertEqual(reply["data"], {"status": "unmatched_command"})
+            self.assertEqual(reply["source"], "motion_unmatched")
+            self.assertFalse(self.mod._pending_actions)
+            self.hal.robot_skill.assert_not_awaited()
+            self.assertFalse(self.hal.moves)
+            self.assertFalse(self.hal.goals)
+
     async def test_local_fallback_model_skill_is_sent_and_announced_once(self):
         self.enable()
         _, feedback = driving_fixture(self.mod)
@@ -278,7 +313,7 @@ class ChatFallbackTest(unittest.IsolatedAsyncioTestCase):
             asyncio.get_running_loop().call_later(.07, feedback, "stand")
             return {"accepted": True}
         self.hal.robot_skill = AsyncMock(side_effect=submit)
-        proposal = await self.chat("请向前滚一圈")
+        proposal = await self.chat("做个向前翻身的动作")
         self.assertEqual(proposal["model_route"], "local_fallback")
         self.assertIn("「翻滚」", proposal["speech"])
         self.hal.robot_skill.assert_not_awaited()

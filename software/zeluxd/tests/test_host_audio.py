@@ -70,6 +70,14 @@ class HostAudioTests(unittest.IsolatedAsyncioTestCase):
         await self.audio.start()
         self.addAsyncCleanup(self.audio.close)
 
+    async def test_wake_handoff_rejects_a_gap_in_the_monitor_backlog(self):
+        async with self.audio.capture("mono", strict=False) as monitor:
+            monitor.put(15, bytes(640))
+            with self.assertRaisesRegex(ZeluxError, "丢帧"):
+                async with self.audio.capture("mono", handoff=(monitor, 12)):
+                    self.fail("A partial command reached the new subscriber")
+            self.assertEqual(len(self.audio._capture.subscribers), 1)
+
     def test_hardware_capture_starts_and_playback_drains_without_writable_poll(self):
         from unittest.mock import Mock, patch
         from zeluxd.host_audio_pcm import AlsaPCM, Route
