@@ -372,6 +372,29 @@ class RobotdMotion:
                 f'等待 robotd 确认策略{"启用" if expected else "关闭"}超时（当前={actual}）'
             ) from exc
 
+    async def held_mouth(self, opening, stand_id):
+        """Never claim a driver, issue a stop or tear down a stand for speech."""
+        if type(opening) not in (int, float) or not 0 <= opening <= 0.60:
+            raise ValueError('invalid held mouth opening')
+        if self._control_lock.locked() or self.enabled or self._stand_id != stand_id:
+            raise RobotdRefused('保持姿态已变更')
+        epoch = self._epoch
+        async with self._control_lock:
+            writer = self._drive_writer
+            if epoch != self._epoch or self.enabled or self._stand_id != stand_id:
+                raise RobotdRefused('保持姿态已变更')
+            if stand_id is None and writer is None:
+                # A normal parked HOME has no owner. robotd still enforces
+                # the driver/maintenance gates and expires this one-shot.
+                await self._call_once('robot.mouth', {'open': opening})
+                return
+            if type(stand_id) is not int or stand_id <= 0 or writer is None:
+                raise RobotdRefused('起身连接已变更')
+            async with self._drive_rpc_lock:
+                if epoch != self._epoch or writer is not self._drive_writer or self.enabled:
+                    raise RobotdRefused('起身连接已变更')
+                await self._exchange(self._drive_reader, writer, 'robot.mouth', {'open': opening})
+
     async def mouth(self, opening):
         if type(opening) not in (int, float) or not math.isfinite(opening) or not 0 <= opening <= 1:
             raise ValueError('invalid mouth opening')

@@ -144,6 +144,10 @@ class HostAudio:
     def cancel(self, kind=None):
         return self._mixer.cancel(kind=kind)
 
+    def speech_level(self, since=0.0):
+        """Read local speech emitted by jobs started since a monotonic timestamp."""
+        return self._mixer.speech_level(since)
+
     async def _begin(self, rate, channels, kind, on_started):
         validate_format(rate, channels)
         if kind not in ("effect", "speech", "music", "test"):
@@ -193,6 +197,10 @@ class HostAudio:
 
     async def play_stream(self, chunks, rate, channels, kind="effect", on_started=None):
         job = await self._begin(rate, channels, kind, on_started)
+        # The local IPC socket also accepts a caller-supplied kind for ducking.
+        # Only in-process speech participates in expressive motion.
+        if kind == "speech":
+            job.track_speech()
         await self._finish_stream(job, chunks, rate, channels)
 
     async def play_pcm(self, pcm, rate, channels, kind="effect", on_started=None):

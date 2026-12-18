@@ -64,6 +64,10 @@ class Module(BaseModule):
         if not isinstance(execution, dict) or type(age) not in (int, float) or not 0 <= age <= 100:
             return
         self._execution = {k: execution[k] for k in ("state", "policy_enabled", "fault") if k in execution}
+        driver = execution.get("driver")
+        if isinstance(driver, dict):
+            self._execution["driver"] = {"armed": driver.get("armed") is True}
+            self._execution["healthy"] = health.get("healthy") is True and (health.get("imu") or {}).get("ready") is True
         if isinstance(recovery, dict):
             if recovery.get("walk_ready") is True and (
                     health.get("healthy") is not True or (health.get("imu") or {}).get("ready") is not True):

@@ -247,6 +247,7 @@ class HostAudioTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(started.is_set())
             self.assertEqual(len(self.devices), 1)
             self.assertEqual(self.devices[0].output, struct.pack("<h", 3000) * 480)
+            self.assertEqual(self.audio.speech_level(), 0)
             self.assertEqual(self.audio.cancel("speech"), 1)
             with self.assertRaises(ZeluxError) as cancelled:
                 await asyncio.wait_for(speech, 1)

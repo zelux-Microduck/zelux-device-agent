@@ -31,6 +31,7 @@ class PadInitTests(unittest.IsolatedAsyncioTestCase):
         pad._armed = False
         pad._drive_owner = None
         pad._drive_generation = 0
+        pad.ctx = SimpleNamespace(hub=SimpleNamespace(estop={"state": "ready"}))
         pad.hal = SimpleNamespace(robot_init=AsyncMock(return_value={'accepted': True}))
         pad.log_event = Mock()
         return pad

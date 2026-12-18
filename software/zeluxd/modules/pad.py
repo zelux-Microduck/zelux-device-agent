@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..errors import ZeluxError, denied, hardware
+from ..robotd_motion import REST_POLICIES
 from .base import BaseModule
 
 # ---------- 手感参数（前端要一模一样地画，所以是常量） ----------
@@ -30,6 +31,16 @@ EXPO = 1.6
 DISCONNECT_S = 1.5     # 掉线多久算真断
 HEARTBEAT_S = 0.45     # 多久没收到 sticks 就自动停车
 SPEED_HZ = 50.0
+SPEECH_MOUTH_PERIOD_S = 0.040
+
+
+def _speech_target(level, previous):
+    # Below ~15% the calibrated jaw is still near the closed position.
+    # Keep pauses silent, but make quiet syllables visible too.
+    if not 0.015 <= level <= 1:
+        return 0.0
+    target = round((0.20 + 1.6 * level) * 20) / 20
+    return min(0.60, previous + 0.25, target)
 
 # ---------- 速度上限：默认值与硬上限（args.limit 只能在中间调，不能突破硬上限） ----------
 # Match robotd's hd1910-walk-v2 command contract, including saved legacy limits.
@@ -92,6 +103,8 @@ class Module(BaseModule):
     name = "pad"
     _manual_revision = 0
     _voice_forward: VoiceForward | None = None
+    _speech_since: float | None = None
+    _speech_next = 0.0
 
     def __init__(self, ctx) -> None:
         super().__init__(ctx)
@@ -118,6 +131,11 @@ class Module(BaseModule):
         self._axes = {"lx": 0.0, "ly": 0.0, "rx": 0.0, "ry": 0.0}
         self._mouth_target = self._mouth_sent = 0.0
         self._mouth_lock = asyncio.Lock()
+        self._held_epoch = None
+        self._held_since = 0.0
+        self._held_open = 0.0
+        self._last_speech_log = None
+        self._stand_reset = None
         self._hat = {"x": 0, "y": 0}
         self._pressed: set[str] = set()
         self._virtual_keys: dict[str, str | None] = {}
@@ -149,6 +167,8 @@ class Module(BaseModule):
     async def start(self) -> None:
         self.spawn(self._monitor_loop())
         self.spawn(self._speed_loop())
+        if self.config.mode in ("linux", "radxa"):
+            self.spawn(self._held_speech_loop())
         self.log.info("手柄模块就绪（绑定 %d 键，虚拟手柄随时可用）", len(self._bindings))
 
     async def stop(self) -> None:
@@ -159,6 +179,7 @@ class Module(BaseModule):
             self._hold_task = None
         await super().stop()
         await self._close_device()
+        self._armed = False
         self._mouth_target = 0.0
         await self._send_speed(0.0, 0.0, 0.0)
 
@@ -293,7 +314,10 @@ class Module(BaseModule):
         lx, ly = self._clamp1(args.get("lx", 0)), self._clamp1(args.get("ly", 0))
         rx, ry = self._clamp1(args.get("rx", 0)), self._clamp1(args.get("ry", 0))
         self._axes.update({"lx": lx, "ly": ly, "rx": rx, "ry": ry})
-        self._last_sticks = time.monotonic()
+        now = time.monotonic()
+        if self._speech_since is None or not self._last_sticks or now - self._last_sticks > HEARTBEAT_S:
+            self._speech_since = now
+        self._last_sticks = now
         self._armed = True
         self._mouth_target = max(triggers)
         if self._mouth_target:
@@ -504,6 +528,7 @@ class Module(BaseModule):
                         "lease_generation": self._drive_generation}
         self._armed = True
         self._last_sticks = time.monotonic()
+        self._speech_since = self._last_sticks
         self._source = "virtual"
         self._note = "已进入驾驶"
         self.log_event("进入驾驶模式：推摇杆走", cat="pad")
@@ -555,6 +580,7 @@ class Module(BaseModule):
         self._drive_owner = None
         self._armed = False
         self._drive_state = "inhibited"
+        self._stand_reset = self._held_epoch = None
         self._mouth_target = 0.0
         self._moving = False
         self._applied = (0.0, 0.0, 0.0)
@@ -646,6 +672,7 @@ class Module(BaseModule):
         if self._armed or (self._drive_owner and self._drive_owner != owner):
             raise denied('请先停下并释放网页控制权，再初始化站姿')
         generation = self._drive_generation
+        previous_stop = self.ctx.hub.estop
         try:
             result = await self.hal.robot_init(ground_recovery=args.get('ground_recovery') is True)
         except Exception as exc:
@@ -662,6 +689,7 @@ class Module(BaseModule):
                 self._retired_drive_lease = None
                 self._seq = -1
             self._drive_state = 'stand'
+            self._stand_reset = (result['ground_recovery'].get('request_id'), previous_stop)
             result = {**result, 'lease_generation': self._drive_generation}
         self._note = ('起身请求已接受，等待主控反馈' if result.get('ground_recovery')
                       else '已请求关节回中，请人工确认机身直立')
@@ -969,16 +997,128 @@ class Module(BaseModule):
         if generation == self._drive_generation:
             await self._flush_mouth()
 
+    async def _held_speech_loop(self):
+        # No dependency on pad.sticks, a browser, or the velocity loop. robotd
+        # expires the overlay even if this task or the Agent disappears.
+        while True:
+            await asyncio.sleep(SPEECH_MOUTH_PERIOD_S)
+            try:
+                await self._held_speech_tick()
+            except Exception as exc:
+                self._held_epoch = None
+                self.log.warning("保持姿态时口型跟随已停止：%s", exc)
+
+    def _held_context(self):
+        if self._armed or self._drive_state not in ("off", "owned", "stand") or self._pressed:
+            return None
+        hub = self.ctx.hub
+        robot = hub.modules.get("robot")
+        feedback = robot.state()["robot"] if robot else {}
+        frame = feedback.get("state") or {}
+        execution = frame.get("execution") or {}
+        safety = frame.get("safety") or {}
+        if ((feedback.get("telemetry") or {}).get("fresh") is not True
+                or execution.get("state") != "holding" or execution.get("policy_enabled") is not False
+                or execution.get("healthy") is not True or execution.get("fault")
+                or (execution.get("driver") or {}).get("armed") is not True
+                or safety.get("fallen") is not False or safety.get("limp") is not False):
+            return None
+        recovery = execution.get("ground_recovery") or {}
+        stand_id = None
+        if self._drive_state == "stand":
+            stand_id = recovery.get("request_id")
+            if (type(stand_id) is not int or stand_id <= 0 or recovery.get("phase") != "standing"
+                    or recovery.get("walk_ready") is not True or frame.get("policy") not in ("walk", "held")):
+                return None
+            # Only a new explicit Start followed by confirmed standing can
+            # clear a previous stop. Never clear an intervening emergency.
+            if self._stand_reset:
+                requested, stop = self._stand_reset
+                if requested != stand_id or hub.estop is not stop:
+                    return None
+                self._stand_reset = None
+                if stop.get("state") in ("confirmed", "pending"):
+                    hub.estop = {"state": "ready", "why": "主控已确认本次起身完成"}
+        elif recovery.get("phase") != "idle" or frame.get("policy") != "held":
+            return None
+        if hub.estop.get("state") != "ready":
+            return None
+        return self._drive_generation, stand_id
+
+    async def _held_speech_tick(self):
+        epoch = self._held_context()
+        if epoch != self._held_epoch:
+            self._held_epoch = epoch
+            self._held_since = time.monotonic()
+            self._held_open = 0.0
+        if epoch is None:
+            return
+        meter = getattr(self.ctx.hub.audio, "speech_level", None)
+        level = meter(self._held_since) if meter else 0
+        opening = _speech_target(level, self._held_open)
+        if not opening and not self._held_open:
+            return
+        async with asyncio.timeout(0.12):
+            await self.hal.held_mouth(opening, epoch[1])
+        if opening:
+            self._log_speech("holding", opening)
+        self._held_open = opening
+
+    def _log_speech(self, mode, opening):
+        now = time.monotonic()
+        if self._last_speech_log is None or now - self._last_speech_log > 1.0:
+            self.log.info("voice.mouth accepted mode=%s open=%.2f", mode, opening)
+        self._last_speech_log = now
+
+    def _speech_opening(self, now: float) -> float:
+        # Only observe local caches. Speech must never acquire a driver, refresh
+        # its heartbeat, or count as manual input during a spoken action cue.
+        if (self._speech_since is None or not self._drive_owner or self._drive_state != "ready"
+                or self._mouth_sent is None or self.ctx.hub.estop.get("state") != "ready"):
+            return 0.0
+        hub = self.ctx.hub
+        meter = getattr(getattr(hub, "audio", None), "speech_level", None)
+        if not meter:
+            return 0.0
+        level = meter(self._speech_since)
+        if not 0.015 <= level <= 1:
+            return 0.0
+        robot = hub.modules.get("robot")
+        feedback = robot.state()["robot"] if robot else {}
+        frame = feedback.get("state") or {}
+        execution = frame.get("execution") or {}
+        if ((feedback.get("telemetry") or {}).get("fresh") is not True
+                or not isinstance(frame.get("policy"), str) or frame["policy"] not in REST_POLICIES
+                or not isinstance(execution, dict)
+                or execution.get("state") != "policy" or execution.get("policy_enabled") is not True
+                or execution.get("fault") or self._pressed):
+            return 0.0
+        if now < self._speech_next:
+            return self._mouth_sent
+        return _speech_target(level, self._mouth_sent)
+
     async def _flush_mouth(self) -> None:
-        if self._mouth_target == self._mouth_sent:
+        if self._mouth_target == self._mouth_sent == 0 and self._speech_since is None:
             return
         async with self._mouth_lock:
+            now = time.monotonic()
             if (not self._armed or self._source != "virtual" or not self._last_sticks
-                    or time.monotonic() - self._last_sticks > HEARTBEAT_S):
+                    or now - self._last_sticks > HEARTBEAT_S):
                 self._mouth_target = 0.0
-            opening = self._mouth_target
+                self._speech_since = None
+            try:
+                opening = self._mouth_target or self._speech_opening(now)
+            except Exception:
+                # An optional observer must never take down the driving loop.
+                self._speech_since = None
+                opening = 0.0
+                self.log.warning("语音口型反馈不可用，已取消跟随", exc_info=True)
+            if not opening or self._mouth_target:
+                self._speech_next = 0.0
             if opening == self._mouth_sent:
                 return
+            if opening and not self._mouth_target:
+                self._speech_next = now + SPEECH_MOUTH_PERIOD_S
             generation = self._drive_generation
             self._mouth_sent = None  # A missing acknowledgement can still mean it was delivered.
             try:
@@ -987,10 +1127,13 @@ class Module(BaseModule):
             except Exception as exc:
                 if generation == self._drive_generation:
                     self._mouth_target = 0.0
+                    self._speech_since = time.monotonic()
                     self._note = f"嘴部指令未确认，已清除扳机输入：{exc}"
                     self.log_event(self._note, level="warning", cat="pad")
             else:
                 self._mouth_sent = opening
+                if opening and not self._mouth_target:
+                    self._log_speech("driving", opening)
 
     def _speed_send_failed(self, reason: str) -> None:
         # Transport delivery and page ownership are separate. Drop this intent,
@@ -1001,6 +1144,7 @@ class Module(BaseModule):
         self._target = (0.0, 0.0, 0.0)
         self._applied = (0.0, 0.0, 0.0)
         self._mouth_target = 0.0
+        self._speech_since = None
         self._moving = False
         self._dirty = False
         self._note = reason

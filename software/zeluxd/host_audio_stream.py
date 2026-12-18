@@ -5,6 +5,7 @@ import asyncio
 from array import array
 from collections import deque
 import logging
+import math
 import threading
 import time
 import uuid
@@ -218,8 +219,14 @@ class Playback:
         self.buf = bytearray()
         self.eof = False
         self.last_frame = 0
+        self.created_at = time.monotonic()
+        self.speech_levels = None
         self.error = None
         self.waiting = False
+
+    def track_speech(self):
+        # Called before the first put. Cover the PCM delay and the RMS window.
+        self.speech_levels = deque(maxlen=32)
 
 
 def mix(parts):
@@ -242,6 +249,15 @@ class Mixer:
         self.thread = None
         self.loop = None
         self.closed = False
+
+    def speech_level(self, since):
+        """Peak normalized RMS of the last 40 ms on the playback clock."""
+        with self.cv:
+            now = time.monotonic()
+            return max((level for job in self.jobs.values()
+                        if job.speech_levels and job.created_at >= since
+                        for stamp, level in job.speech_levels
+                        if now - 0.040 <= stamp <= now), default=0.0)
 
     def begin(self, route, kind, on_started=None):
         with self.cv:
@@ -339,6 +355,7 @@ class Mixer:
                     return
                 speech = any(job.kind == "speech" for job in jobs)
                 parts = []
+                voiced = []
                 first_blocks = []
                 draining = False
                 for job in jobs:
@@ -351,6 +368,8 @@ class Mixer:
                             job.waiting = False
                             self.loop.call_soon_threadsafe(job.space.set)
                         parts.append((data, 4 if speech and job.kind == "music" else 1))
+                        if job.speech_levels is not None:
+                            voiced.append((job, data))
                         if job.on_started is not None:
                             first_blocks.append(job)
                         job.last_frame = written + len(data) // width
@@ -370,8 +389,18 @@ class Mixer:
                 for job in first_blocks:
                     self.loop.call_soon_threadsafe(job.on_started)
                     job.on_started = None
+                start_frame = written
                 written += len(pcm) // width
                 played = written - raw.delay()
+                if voiced:
+                    # Timestamp the first frame of the block, not the producer's
+                    # enqueue time. Music and effects never enter the meter.
+                    stamp = time.monotonic() + (start_frame - played) / route.rate
+                    for job, data in voiced:
+                        values = samples(data)
+                        level = math.sqrt(sum(v * v for v in values) / len(values)) / 32768
+                        with self.cv:
+                            job.speech_levels.append((stamp, level))
             else:
                 raw.drain(self._interrupted)
                 played = written

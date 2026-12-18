@@ -351,6 +351,9 @@ class RadxaHal(Hal):
     async def drive_mouth(self, opening: float) -> None:
         await self._robot_motion.mouth(opening)
 
+    async def held_mouth(self, opening: float, stand_id: int | None) -> None:
+        await self._robot_motion.held_mouth(opening, stand_id)
+
     async def robot_init(self, *, ground_recovery=False) -> dict:
         return await self._robot_motion.init(ground_recovery=ground_recovery)
 
