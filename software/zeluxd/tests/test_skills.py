@@ -564,6 +564,36 @@ class BuiltinSkillsTest(Base):
         self.assertNotIn("sk-real-secret", json.dumps(self.hub.logs, ensure_ascii=False))
         self.assertNotIn("sk-real-secret", json.dumps(out, ensure_ascii=False))
 
+    async def test_clear_cloud_key_removes_only_copies_of_current_chat_key(self):
+        await self.mod.cmd("config", {"api_key": "other-key", "save_cloud_preset": "other",
+                                     "asr": {"cloud": {"api_key": "asr-key"}}})
+        await self.mod.cmd("config", {"api_key": "chat-key", "save_cloud_preset": "one", "model": "demo"})
+        await self.mod.cmd("config", {"save_cloud_preset": "two", "model_mode": "local"})
+        await self.mod.cmd("config", {"api_key": ""})
+        self.assertEqual(self.mod.cfg["api_key"], "chat-key")
+        self.mod._cloud_verified = True
+        out = await self.mod.cmd("config", {"clear_key": True, "api_key": "", "_client_session": "web"})
+        self.assertFalse(out["has_key"])
+        self.assertEqual(out["api_key"], "")
+        self.assertIsNone(self.mod._cloud_verified)
+        self.assertEqual(out["cloud_preset"], "two")
+        self.assertEqual(out["model_mode"], "local")
+        stored = json.loads(self.mod.store_path.read_text("utf-8"))
+        self.assertNotIn("chat-key", json.dumps(stored))
+        self.assertEqual(stored["asr"]["cloud"]["api_key"], "asr-key")
+        self.assertEqual(stored["cloud_presets"]["other"]["api_key"], "other-key")
+        self.assertNotIn("other-key", json.dumps(out))
+        self.assertEqual(stored["cloud_presets"]["one"]["model"], "demo")
+        self.assertFalse((await self.mod.cmd("config", {"cloud_preset": "one"}))["has_key"])
+
+    async def test_clear_key_rejects_ambiguous_save(self):
+        await self.mod.cmd("config", {"api_key": "keep"})
+        for payload in ({"clear_key": "false"}, {"clear_key": True, "api_key": "new"},
+                        {"clear_key": True, "cloud_preset": "some"}):
+            with self.assertRaises(ZeluxError):
+                await self.mod.cmd("config", payload)
+        self.assertEqual(self.mod.cfg["api_key"], "keep")
+
     async def test_config_keeps_key_when_masked_value_posted_back(self) -> None:
         """前端把打码值原样提交回来时不能把真 key 覆盖成 sk-***。"""
         await self.mod.cmd("config", {"api_key": "sk-one"})

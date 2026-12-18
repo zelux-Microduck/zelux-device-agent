@@ -12,6 +12,7 @@ import time
 
 from .. import __version__
 from ..errors import ZeluxError
+from ..host_wifi import wifi_command
 from .base import BaseModule
 
 
@@ -73,8 +74,13 @@ class Module(BaseModule):
             return {"items": items}
         if op == "time":
             return {"now": time.time(), "text": time.strftime("%Y-%m-%d %H:%M:%S")}
-        if op == "wifi_scan":
-            return {"networks": await self._wifi_scan()}
+        if op in ("wifi_status", "wifi_scan", "wifi_connect", "wifi_keep", "wifi_revert"):
+            try:
+                return await wifi_command(self.config, op, args)
+            except ZeluxError as exc:
+                if op == "wifi_scan" and exc.code == "unavailable" and shutil.which("nmcli"):
+                    return {"networks": await self._wifi_scan(), "can_connect": False}
+                raise
         if op in ("reboot", "poweroff"):
             label = "重启" if op == "reboot" else "关机"
             if args.get("confirm") is not True:

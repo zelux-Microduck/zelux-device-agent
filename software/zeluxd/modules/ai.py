@@ -1124,6 +1124,7 @@ class Module(BaseModule):
             "model": self.cfg.get("model"),
             "api_key": _mask_key(key),          # 永远打码
             "has_key": bool(key),
+            "clear_key_presets": True,
             "temperature": self.cfg.get("temperature"),
             "vision_model": self.cfg.get("vision_model") or "",
             "system_prompt": self.cfg.get("system_prompt") or "",
@@ -1139,15 +1140,28 @@ class Module(BaseModule):
 
     def _op_config(self, args: dict) -> dict:
         patch: dict = {}
+        if "clear_key" in args and type(args["clear_key"]) is not bool:
+            raise ZeluxError("删除密钥需要明确确认", "invalid")
+        clearing = args.get("clear_key") is True
+        if clearing:
+            if args.get("api_key") or set(args) - {"op", "_client_session", "clear_key", "api_key"}:
+                raise ZeluxError("请单独删除云端密钥，不要同时保存其他设置", "invalid")
+            current = self.cfg.get("api_key")
+            if not current:
+                return self.public_cfg()
+            # A named preset can otherwise silently put the same key back.
+            patch["api_key"] = ""
+            patch["cloud_presets"] = {
+                name: {"api_key": ""} for name, item in self.cfg.get("cloud_presets", {}).items()
+                if item.get("api_key") == current
+            }
         for k in ("provider", "base_url", "model", "temperature", "vision_model", "system_prompt"):
             if k in args and args[k] is not None:
                 patch[k] = args[k]
         if "api_key" in args:
             key = str(args.get("api_key") or "")
             # 传空或传回打码值 = 不改；要清空得明确说 clear_key
-            if args.get("clear_key"):
-                patch["api_key"] = ""
-            elif key and key != MASK:
+            if key and key != MASK:
                 patch["api_key"] = key
         for k in ("asr", "tts", "skills"):
             if isinstance(args.get(k), dict):
@@ -1165,7 +1179,7 @@ class Module(BaseModule):
             patch["cloud_presets"] = {**self.cfg.get("cloud_presets", {}), name: {
                 "name": name, **{k: merged.get(k, "") for k in ("model", "base_url", "api_key")}}}
             patch["cloud_preset"] = name
-        elif "cloud_preset" not in patch and any(k in patch and patch[k] != self.cfg.get(k)
+        elif not clearing and "cloud_preset" not in patch and any(k in patch and patch[k] != self.cfg.get(k)
                                                    for k in ("model", "base_url", "api_key")):
             patch["cloud_preset"] = ""
         if not patch:
